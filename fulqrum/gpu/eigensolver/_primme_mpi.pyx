@@ -871,7 +871,12 @@ def eigsh(
             _set_int(pp, PRIMME_procID, int(H._comm.Get_rank()))
             _set_int(pp, PRIMME_numEvals, k)
             _set_double(pp, PRIMME_eps, tol)
-            _set_int(pp, PRIMME_printLevel, printLevel)
+            # With several ranks, level 1 makes PRIMME print where an internal
+            # error happened; at level 0 the resulting MPI abort is unexplained.
+            _set_int(
+                pp, PRIMME_printLevel,
+                max(printLevel, 1) if H._comm.Get_size() > 1 else printLevel,
+            )
             if use_gpu:
                 _set_pointer(pp, PRIMME_matrixMatvec, <void *>c_matvec_gpu)
                 own_cublas_handle = fq_primme_cublas_create_()
@@ -981,9 +986,12 @@ def eigsh(
             message = f"PRIMME failed with error code {err}"
             if gpu_error:
                 message += f"; GPU offload: {gpu_error}"
+            failure = RuntimeError(message)
+            # The caller tells a one-rank error from -3 (not converged, all ranks).
+            failure.primme_code = int(err)
             if ctx.exc is not None:
-                raise RuntimeError(message) from ctx.exc
-            raise RuntimeError(message)
+                raise failure from ctx.exc
+            raise failure
 
         init_size_out = 0
         primme_get_member(pp, <primme_params_label>PRIMME_initSize, &init_size_out)

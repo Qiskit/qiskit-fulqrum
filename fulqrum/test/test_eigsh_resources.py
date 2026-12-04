@@ -33,14 +33,19 @@ class _Duplicate:
 
 
 class _Comm:
-    def __init__(self):
+    def __init__(self, size=2):
         self.duplicates = []
+        self.size = size
+        self.aborts = []
 
     def Get_rank(self):  # noqa: N802
         return 0
 
     def Get_size(self):  # noqa: N802
-        return 2
+        return self.size
+
+    def Abort(self, errorcode=1):  # noqa: N802
+        self.aborts.append(errorcode)
 
     def allgather(self, value):
         return [value, value]
@@ -61,14 +66,20 @@ def _operator(comm):
     )
 
 
-@pytest.mark.parametrize("fails", [False, True], ids=["returns", "raises"])
-def test_the_overlap_communicator_is_freed_once(monkeypatch, fails):
-    comm = _Comm()
+def _solver_error(code):
+    error = RuntimeError(f"PRIMME failed with error code {code}")
+    error.primme_code = code
+    return error
 
+
+def _run_overlap_solve(monkeypatch, comm, error):
     def eigsh(H, *args, **kwargs):
-        assert len(comm.duplicates) == 1 and comm.duplicates[0].freed == 0
-        if fails:
-            raise RuntimeError("solve failed")
+        # One rank needs no overlap communicator.
+        expected = 1 if comm.Get_size() > 1 else 0
+        assert len(comm.duplicates) == expected
+        assert all(duplicate.freed == 0 for duplicate in comm.duplicates)
+        if error is not None:
+            raise error
         return np.zeros(1)
 
     backend = SimpleNamespace(eigsh=eigsh, gpu_backend_available=lambda: False)
@@ -78,12 +89,41 @@ def test_the_overlap_communicator_is_freed_once(monkeypatch, fails):
     monkeypatch.setattr(pd, "_GuardedOverlap", lambda inner, comm: inner)
     monkeypatch.setattr(pd, "_abort_on_rank_error", lambda fn, comm, what: fn)
     H = _operator(comm)
-    if fails:
-        with pytest.raises(RuntimeError, match="solve failed"):
-            pd.distributed_primme_eigsh(H, k=1, gpu=False)
-    else:
+    if error is None:
         pd.distributed_primme_eigsh(H, k=1, gpu=False)
-    assert [duplicate.freed for duplicate in comm.duplicates] == [1]
+    else:
+        with pytest.raises(RuntimeError, match="PRIMME failed"):
+            pd.distributed_primme_eigsh(H, k=1, gpu=False)
+
+
+@pytest.mark.parametrize(
+    "size, error",
+    [
+        (2, None),
+        (2, _solver_error(-3)),
+        (1, _solver_error(-1)),
+        (2, RuntimeError("PRIMME failed: setup failed on every rank")),
+    ],
+    ids=["returns", "not_converged", "single_rank_error", "error_on_every_rank"],
+)
+def test_the_overlap_communicator_is_freed_once(monkeypatch, size, error):
+    comm = _Comm(size)
+    _run_overlap_solve(monkeypatch, comm, error)
+    assert comm.aborts == []
+    assert [duplicate.freed for duplicate in comm.duplicates] == (
+        [1] if size > 1 else []
+    )
+
+
+def test_a_one_rank_primme_error_aborts_without_freeing(monkeypatch, capsys):
+    # The other ranks still wait in a PRIMME reduction: abort, and do not call
+    # the collective Comm.Free.
+    comm = _Comm(2)
+    _run_overlap_solve(monkeypatch, comm, _solver_error(-1))
+    assert comm.aborts == [1]
+    assert [duplicate.freed for duplicate in comm.duplicates] == [0]
+    err = capsys.readouterr().err
+    assert "PRIMME solve failed on rank 0" in err and "Aborting the MPI job" in err
 
 
 @pytest.mark.parametrize("setting, expected", [("on", True), ("0", False)])

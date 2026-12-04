@@ -190,10 +190,9 @@ def distributed_primme_eigsh(
         ImportError: The native PRIMME extension or a required Python dependency
             is unavailable.
         RuntimeError: PRIMME fails, cannot use the requested backend, or does
-            not converge and unconverged returns are disabled.
-
-    Multi-rank GPU matvec/preconditioner callback failures abort the MPI job to
-    prevent peers from waiting indefinitely in collective operations.
+            not converge and unconverged returns are disabled. With more than
+            one rank, a failure inside the solve (other than not converging)
+            aborts the MPI job instead, so other ranks do not wait forever.
     """
 
     _check_operator(H)
@@ -234,6 +233,11 @@ def distributed_primme_eigsh(
     started = time.perf_counter()
     try:
         result = run_primme(backend, H, options, callbacks)
+    except BaseException as exc:
+        if _abort_on_solver_error(H._comm, exc):
+            # Comm.Free is collective: the other ranks are still in the solve.
+            callbacks.primme_comm = None
+        raise
     finally:
         if callbacks.primme_comm is not None:
             callbacks.primme_comm.Free()
@@ -632,6 +636,34 @@ def _host_result(result, use_gpu, options):
     ):
         result[-1]["gpu_eigsh"] = bool(use_gpu)
     return result
+
+
+# PRIMME status that every rank returns together (not converged).
+_PRIMME_NOT_CONVERGED = -3
+
+
+def _abort_on_solver_error(comm, exc) -> bool:
+    """Aborts the MPI job if PRIMME failed inside the solve; returns whether it did.
+
+    Such an error (for example a failed GPU allocation) can happen on one rank
+    only, and the other ranks would then wait forever in a PRIMME reduction.
+    Not converged (-3) happens on every rank together, so it is raised normally.
+    """
+    code = getattr(exc, "primme_code", None)
+    if comm.Get_size() == 1 or code is None or code == _PRIMME_NOT_CONVERGED:
+        return False
+    import sys  # noqa: PLC0415
+    import traceback  # noqa: PLC0415
+
+    sys.stderr.write(
+        f"PRIMME solve failed on rank {comm.Get_rank()}: "
+        f"{type(exc).__name__}: {exc}\n"
+        "Aborting the MPI job to prevent other ranks from waiting indefinitely in collective operations.\n"
+    )
+    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+    sys.stderr.flush()
+    comm.Abort(1)
+    return True
 
 
 def _abort_on_rank_error(fn, comm, what: str):
