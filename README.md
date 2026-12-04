@@ -35,7 +35,7 @@ Docs: https://qiskit.github.io/qiskit-fulqrum/
 
 ## Installation
 
-The steps below install the CPU version. For distributed GPU support, see [GPU_INSTALL.md](GPU_INSTALL.md).
+The steps below install the CPU version. For distributed GPU support, see [GPU_INSTALL.md](GPU_INSTALL.md). For good practices with the GPU features, see [GPU_USER_GUIDE.md](GPU_USER_GUIDE.md).
 
 ### Requirements
 

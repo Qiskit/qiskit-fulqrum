@@ -5,6 +5,8 @@ distributed PRIMME interface, and the pinned PRIMME source with Fulqrum's patche
 and cuBLAS backend. One build switch, `FQ_BUILD_GPU=1`, enables the complete stack.
 PRIMME's BLAS integer width and symbol convention are fixed by the build:
 64-bit integers with `_64_` BLAS/LAPACK symbols.
+For good practices with the GPU features after installation, see
+[GPU_USER_GUIDE.md](GPU_USER_GUIDE.md).
 
 ## Requirements
 
