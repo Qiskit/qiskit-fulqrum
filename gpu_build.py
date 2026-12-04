@@ -1148,7 +1148,7 @@ def _primme_mpi_extension(root, make_ext):
     if gpu_enabled():
         sources += [
             f"{root}/gpu/eigensolver/dense_gpu_offload.cpp",
-            f"{root}/gpu/eigensolver/managed_basis.cpp",
+            f"{root}/gpu/eigensolver/pooled_basis.cpp",
             f"{root}/gpu/eigensolver/host_pinned_basis.cpp",
             f"{root}/gpu/eigensolver/host_spec.cpp",
         ]

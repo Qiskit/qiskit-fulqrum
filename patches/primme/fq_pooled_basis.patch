@@ -1,0 +1,146 @@
+diff --git a/src/linalg/cublas_wrapper.c b/src/linalg/cublas_wrapper.c
+index 21a300f..6661153 100644
+--- a/src/linalg/cublas_wrapper.c
++++ b/src/linalg/cublas_wrapper.c
+@@ -75,8 +75,23 @@
+ #define XGEMV     CONCAT(GPU_SELECT(cublas,hipblas),ARITH( , , Sgemv , Cgemv , Dgemv , Zgemv , , ))
+ #define XTRSM     CONCAT(GPU_SELECT(cublas,hipblas),ARITH( , , Strsm , Ctrsm , Dtrsm , Ztrsm , , ))
+ 
++#if defined(PRIMME_WITH_CUBLAS) && !defined(CHECK_TEMPLATE)
++/* Fulqrum: hooks for the pooled basis (pooled_basis.cpp), arrays that are GPU
++ * memory followed by host memory. Weak, so PRIMME also links without them. */
++extern void *fq_primme_gpu_basis_take(size_t bytes) __attribute__((weak));
++extern int fq_primme_gpu_basis_give_back(void *x) __attribute__((weak));
++extern size_t fq_primme_gpu_basis_piece(const void *x, size_t bytes)
++      __attribute__((weak));
++#endif
++
+ static int free_fn_dummy (void *p, primme_context ctx) {
+    (void)ctx;
++#if defined(PRIMME_WITH_CUBLAS) && !defined(CHECK_TEMPLATE)
++   /* Fulqrum: a pooled basis array is given back, not freed. */
++   if (fq_primme_gpu_basis_give_back && fq_primme_gpu_basis_give_back(p)) {
++      return 0;
++   }
++#endif
+    return GPU_SYMBOL(Free)(p) == GPU_SYMBOL(Success) ? 0 : PRIMME_MALLOC_FAILURE;
+ }
+ 
+@@ -140,6 +155,37 @@ static GPUBLAS_SYMBOL(Operation_t) toCublasOperation(const char trans) {
+ #define cublasScalEx cublasScalEx_64
+ #endif
+ 
++/* Fulqrum: CUDA rejects a copy or memset across the GPU/host boundary of a
++ * pooled basis array, so these split the call there. */
++static size_t fq_piece(const void *p, size_t n) {
++   return fq_primme_gpu_basis_piece ? fq_primme_gpu_basis_piece(p, n) : n;
++}
++
++static cudaError_t fq_memcpy_split(
++      void *y, const void *x, size_t w, enum cudaMemcpyKind kind) {
++   cudaError_t e = cudaSuccess;
++   while (w > 0 && e == cudaSuccess) {
++      size_t k = fq_piece(x, w), ky = fq_piece(y, w);
++      if (ky < k) k = ky;
++      e = cudaMemcpy(y, x, k, kind);
++      x = (const char *)x + k;
++      y = (char *)y + k;
++      w -= k;
++   }
++   return e;
++}
++
++static cudaError_t fq_memset_split(void *x, size_t w) {
++   cudaError_t e = cudaSuccess;
++   while (w > 0 && e == cudaSuccess) {
++      size_t k = fq_piece(x, w);
++      e = cudaMemset(x, 0, k);
++      x = (char *)x + k;
++      w -= k;
++   }
++   return e;
++}
++
+ /* Fulqrum: copy n columns of w bytes with one cudaMemcpy or column by
+  * column. It returns 0 if the caller must use cudaMemcpy2D. */
+ static int fq_memcpy_cols(cudaError_t *err, void *y, size_t ldy, const void *x,
+@@ -147,12 +193,14 @@ static int fq_memcpy_cols(cudaError_t *err, void *y, size_t ldy, const void *x,
+    const char *xb = (const char *)x;
+    char *yb = (char *)y;
+    size_t j;
+-   int overlap = xb < yb + (ldy * (n - 1) + w) && yb < xb + (ldx * (n - 1) + w);
++   size_t ext_x = ldx * (n - 1) + w, ext_y = ldy * (n - 1) + w;
++   int overlap = xb < yb + ext_y && yb < xb + ext_x;
++   int split = fq_piece(x, ext_x) < ext_x || fq_piece(y, ext_y) < ext_y;
+    if (w == ldx && w == ldy && !overlap) {
+-      *err = cudaMemcpy(y, x, w * n, kind);
++      *err = fq_memcpy_split(y, x, w * n, kind);
+       return 1;
+    }
+-   if (ldx <= (size_t)INT_MAX && ldy <= (size_t)INT_MAX) {
++   if (!split && ldx <= (size_t)INT_MAX && ldy <= (size_t)INT_MAX) {
+       return 0;
+    }
+    /* Columns can overlap only if ldx is equal to ldy. Copy in a safe order. */
+@@ -162,7 +210,7 @@ static int fq_memcpy_cols(cudaError_t *err, void *y, size_t ldy, const void *x,
+    *err = cudaSuccess;
+    for (j = 0; j < n && *err == cudaSuccess; j++) {
+       size_t c = yb > xb ? n - 1 - j : j;
+-      *err = cudaMemcpy(yb + ldy * c, xb + ldx * c, w, kind);
++      *err = fq_memcpy_split(yb + ldy * c, xb + ldx * c, w, kind);
+    }
+    return 1;
+ }
+@@ -172,16 +220,17 @@ static int fq_memcpy_cols(cudaError_t *err, void *y, size_t ldy, const void *x,
+ static int fq_memset_cols(
+       cudaError_t *err, void *x, size_t ldx, size_t w, size_t n) {
+    size_t j;
++   size_t ext = ldx * (n - 1) + w;
+    if (w == ldx) {
+-      *err = cudaMemset(x, 0, w * n);
++      *err = fq_memset_split(x, w * n);
+       return 1;
+    }
+-   if (ldx <= (size_t)INT_MAX) {
++   if (fq_piece(x, ext) == ext && ldx <= (size_t)INT_MAX) {
+       return 0;
+    }
+    *err = cudaSuccess;
+    for (j = 0; j < n && *err == cudaSuccess; j++) {
+-      *err = cudaMemset((char *)x + ldx * j, 0, w);
++      *err = fq_memset_split((char *)x + ldx * j, w);
+    }
+    return 1;
+ }
+@@ -284,7 +333,18 @@ int Num_malloc_Sprimme(PRIMME_INT n, SCALAR **x, primme_context ctx) {
+ 
+    /* Allocate memory */
+ 
++#ifdef PRIMME_WITH_CUBLAS
++   /* Fulqrum: V and W take the pooled basis arrays reserved before the solve
++    * (matched by size); all other arrays use cudaMalloc. */
++   if (fq_primme_gpu_basis_take &&
++         (*x = (SCALAR *)fq_primme_gpu_basis_take(n * sizeof(SCALAR)))) {
++      goto fq_allocated;
++   }
++#endif
+    CHKERRCUDA(GPU_SYMBOL(Malloc)((void**)x, n * sizeof(SCALAR)));
++#ifdef PRIMME_WITH_CUBLAS
++fq_allocated:; /* A reserved basis array goes to this label. */
++#endif
+ 
+    /* Register the allocation */
+ 
+@@ -316,6 +376,12 @@ int Num_free_Sprimme(SCALAR *x, primme_context ctx) {
+ 
+    /* Free pointer */
+ 
++#ifdef PRIMME_WITH_CUBLAS
++   /* Fulqrum: a pooled basis array is given back, not freed. */
++   if (fq_primme_gpu_basis_give_back && fq_primme_gpu_basis_give_back(x)) {
++      return 0;
++   }
++#endif
+    CHKERRCUDA(GPU_SYMBOL(Free(x)));
+ 
+    return 0;

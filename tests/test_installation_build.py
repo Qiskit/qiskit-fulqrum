@@ -288,7 +288,7 @@ def test_gpu_registration_preserves_every_native_source(monkeypatch):
         "host_gemv.cpp",
         "host_dense.cpp",
         "dense_gpu_offload.cpp",
-        "managed_basis.cpp",
+        "pooled_basis.cpp",
         "host_pinned_basis.cpp",
         "host_spec.cpp",
     }

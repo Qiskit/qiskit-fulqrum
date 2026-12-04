@@ -10,8 +10,9 @@
 # copyright notice, and modified files need to carry a notice indicating
 # that they have been altered from the originals.
 
-"""Device-side diagonals for the distributed PRIMME solver."""
+"""Pooled basis and device-side diagonals of the distributed PRIMME solver."""
 
+import mmap
 from itertools import combinations
 from pathlib import Path
 
@@ -153,3 +154,87 @@ def test_chunked_host_to_device_copy(monkeypatch):
     out = cupy.asnumpy(device)
     np.testing.assert_array_equal(out[:, :2], host[:, :2])
     assert not out[:, 2].any()
+
+
+class _DiagonalOperator:
+    """H = diag(d) on one rank, with device matvecs."""
+
+    supports_device_matvec = True
+
+    def __init__(self, d):
+        from mpi4py import MPI
+
+        self._comm = MPI.COMM_SELF
+        self.n_local = int(d.size)
+        self.shape = (self.n_local, self.n_local)
+        self._d = cupy.asarray(d)
+
+    def _matvec(self, x, out=None):
+        if out is None:
+            return self._d * x
+        cupy.multiply(self._d, x, out=out)
+        return out
+
+
+def _coherent_link() -> bool:
+    from fulqrum.gpu.eigensolver import primme_distributed as pd
+
+    attribute = pd._CUDA_ATTR_PAGEABLE_USES_HOST_PAGE_TABLES
+    return cupy.cuda.runtime.deviceGetAttribute(attribute, cupy.cuda.Device().id) == 1
+
+
+# 20 million rows x 8 columns: 1.19 GiB per basis array. With 1.1 GiB of
+# budget the first array gets a device part of 1 GiB (device parts of split
+# arrays are whole GiB), so its boundary lies inside column 6 and PRIMME's
+# restart copies have to split there; the second array is host memory.
+@needs_gpu_primme
+@pytest.mark.parametrize(
+    "budget_gib, layout",
+    [("64", "device"), ("1.1", "split"), ("0", "host")],
+    ids=["device_only", "split", "host_only"],
+)
+def test_pooled_basis_solve_matches_the_device_basis(monkeypatch, budget_gib, layout):
+    pytest.importorskip("mpi4py")
+    from fulqrum.gpu.eigensolver import primme_distributed as pd
+
+    if not _coherent_link():
+        pytest.skip("the pooled basis needs an NVLink-C2C GPU")
+    rng = np.random.default_rng(5)
+    d = 1.0 + rng.uniform(0.0, 1.0, 20_000_000)
+    d[12_345] = 0.25
+    H = _DiagonalOperator(d)
+    options = {"k": 1, "tol": 1e-9, "conv": "abs", "ncv": 8, "gpu": True}
+
+    monkeypatch.delenv("FQ_PRIMME_POOLED_BASIS", raising=False)
+    reference, _ = pd.distributed_primme_eigsh(H, **options)
+
+    seen = []
+    release = pd._release_pooled_basis
+
+    def record(backend):
+        seen.append(backend.pooled_basis_state())
+        release(backend)
+
+    monkeypatch.setattr(pd, "_release_pooled_basis", record)
+    monkeypatch.setenv("FQ_PRIMME_POOLED_BASIS", "1")
+    monkeypatch.setenv("FQ_PRIMME_HBM_BUDGET_GB", budget_gib)
+    evals, evecs = pd.distributed_primme_eigsh(H, **options)
+
+    assert evals[0] == pytest.approx(0.25, abs=1e-9)
+    assert evals[0] == pytest.approx(reference[0], abs=1e-9)
+    assert abs(evecs[12_345, 0]) == pytest.approx(1.0, abs=1e-6)
+    # k = 1: PRIMME's eigenvectors lived in host memory, returned without a copy
+    owner = evecs
+    while isinstance(owner, np.ndarray):
+        owner = owner.base
+    assert isinstance(owner, memoryview) and isinstance(owner.obj, mmap.mmap)
+    reserved, taken, parts = seen[0]
+    assert (reserved, taken) == (2, 2)
+    (dev0, host0), (dev1, host1) = parts
+    if layout == "device":
+        assert host0 == host1 == 0 and dev0 > 0 and dev1 > 0
+    elif layout == "split":
+        assert dev0 == 1 << 30 and host0 > 0 and dev1 == 0
+    else:
+        assert dev0 == dev1 == 0
+    assert pd._load_backend().pooled_basis_state()[0] == 0  # released after the solve

@@ -173,10 +173,49 @@ cdef extern from *:
     { int i; for (i = 0; i < 5; i++) counts[i] = 0; for (i = 0; i < 3; i++) seconds[i] = 0.0; }
     #endif
     #ifdef FQ_PRIMME_GPU
-    extern "C" void fq_primme_gpu_basis_set_reserve(double gib);
-    static void fq_primme_gpu_basis_set_reserve_(double gib) { fq_primme_gpu_basis_set_reserve(gib); }
+    extern "C" int fq_pooled_basis_reserve(size_t bytes, int count, size_t device_budget,
+                                           char *why, size_t why_len);
+    extern "C" void fq_pooled_basis_release(void);
+    extern "C" int fq_pooled_basis_plan(size_t bytes, int count, size_t device_budget,
+                                        size_t *host_bytes, int *numa_node, long long *node_free,
+                                        char *why, size_t why_len);
+    static int fq_pooled_basis_plan_(size_t bytes, int count, size_t device_budget,
+                                     size_t *host_bytes, int *numa_node, long long *node_free,
+                                     char *why, size_t why_len)
+    { return fq_pooled_basis_plan(bytes, count, device_budget, host_bytes, numa_node, node_free,
+                                  why, why_len); }
+    extern "C" void fq_pooled_basis_counts(int *reserved, int *taken);
+    extern "C" void fq_pooled_basis_layout(int i, size_t *device, size_t *host);
+    static int fq_pooled_basis_reserve_(size_t bytes, int count, size_t device_budget,
+                                        char *why, size_t why_len)
+    { return fq_pooled_basis_reserve(bytes, count, device_budget, why, why_len); }
+    static void fq_pooled_basis_release_(void) { fq_pooled_basis_release(); }
+    static void fq_pooled_basis_counts_(int *reserved, int *taken)
+    { fq_pooled_basis_counts(reserved, taken); }
+    static void fq_pooled_basis_layout_(int i, size_t *device, size_t *host)
+    { fq_pooled_basis_layout(i, device, host); }
+    extern "C" int fq_pooled_host_place(void *p, size_t bytes, int *numa_node,
+                                        char *why, size_t why_len);
+    static int fq_pooled_host_place_(void *p, size_t bytes, int *numa_node,
+                                     char *why, size_t why_len)
+    { return fq_pooled_host_place(p, bytes, numa_node, why, why_len); }
     #else
-    static void fq_primme_gpu_basis_set_reserve_(double gib) { (void)gib; }
+    static int fq_pooled_basis_reserve_(size_t bytes, int count, size_t device_budget,
+                                        char *why, size_t why_len)
+    { (void)bytes; (void)count; (void)device_budget;
+      if (why && why_len) why[0] = 0; return 1; }
+    static void fq_pooled_basis_release_(void) { }
+    static int fq_pooled_basis_plan_(size_t bytes, int count, size_t device_budget,
+                                     size_t *host_bytes, int *numa_node, long long *node_free,
+                                     char *why, size_t why_len)
+    { (void)bytes; (void)count; (void)device_budget; *host_bytes = 0; *numa_node = -1;
+      *node_free = -1; if (why && why_len) why[0] = 0; return 1; }
+    static void fq_pooled_basis_counts_(int *reserved, int *taken) { *reserved = 0; *taken = 0; }
+    static void fq_pooled_basis_layout_(int i, size_t *device, size_t *host)
+    { (void)i; *device = 0; *host = 0; }
+    static int fq_pooled_host_place_(void *p, size_t bytes, int *numa_node,
+                                     char *why, size_t why_len)
+    { (void)p; (void)bytes; *numa_node = -1; if (why && why_len) why[0] = 0; return 1; }
     #endif
     """
     ctypedef int (*fq_matvec_start_fn)(double *, double *, primme_params *) noexcept
@@ -196,7 +235,15 @@ cdef extern from *:
     long long fq_primme_spec_chunk_rows_() nogil
     int fq_primme_spec_wait_rows_(long long rows) nogil
     void fq_primme_spec_wait_output_free_() nogil
-    void fq_primme_gpu_basis_set_reserve_(double gib)
+    int fq_pooled_basis_reserve_(size_t bytes, int count, size_t device_budget,
+                                 char *why, size_t why_len) nogil
+    void fq_pooled_basis_release_()
+    int fq_pooled_basis_plan_(size_t bytes, int count, size_t device_budget, size_t *host_bytes,
+                              int *numa_node, long long *node_free, char *why, size_t why_len)
+    void fq_pooled_basis_counts_(int *reserved, int *taken)
+    void fq_pooled_basis_layout_(int i, size_t *device, size_t *host)
+    int fq_pooled_host_place_(void *p, size_t bytes, int *numa_node,
+                              char *why, size_t why_len) nogil
 
 
 cdef enum:
@@ -420,6 +467,8 @@ cdef void c_matvec_gpu(
         )
         ierr[0] = 0
     except BaseException as exc:  # noqa: BLE001
+        # With several ranks, primme_distributed wraps gpu_matvec so that an
+        # error aborts the MPI job before it gets here.
         ctx.exc = exc
         ierr[0] = 1
 
@@ -511,14 +560,72 @@ def spec_wait_output_free():
         fq_primme_spec_wait_output_free_()
 
 
-def managed_basis_set_reserve(double gib):
-    """Set the default device-memory reserve of the managed GPU basis, in GiB.
+def pooled_basis_reserve(size_t nbytes, int count, size_t device_budget):
+    """Reserves ``count`` basis arrays of ``nbytes`` each.
 
-    For use after a warm-up matvec; ``FQ_PRIMME_HBM_RESERVE_GB`` still takes
-    precedence.
+    The GPU parts together use at most ``device_budget`` bytes. Returns
+    ``(True, "")`` or ``(False, reason)``; a failure leaves nothing reserved.
     """
 
-    fq_primme_gpu_basis_set_reserve_(gib)
+    cdef char why[512]
+    cdef int status
+    why[0] = 0
+    with nogil:
+        status = fq_pooled_basis_reserve_(nbytes, count, device_budget, why, sizeof(why))
+    return status == 0, why.decode(errors="replace")
+
+
+def pooled_basis_plan(size_t nbytes, int count, size_t device_budget):
+    """Plans ``pooled_basis_reserve`` without allocating.
+
+    Returns ``(ok, reason, host_bytes, numa_node, node_free_bytes)``; ``-1``
+    means unknown.
+    """
+
+    cdef char why[512]
+    cdef size_t host = 0
+    cdef int node = -1
+    cdef long long free_b = -1
+    why[0] = 0
+    status = fq_pooled_basis_plan_(nbytes, count, device_budget, &host, &node, &free_b,
+                                   why, sizeof(why))
+    return status == 0, why.decode(errors="replace"), int(host), int(node), int(free_b)
+
+
+def pooled_host_place(size_t address, size_t nbytes):
+    """Binds a page-aligned host range to the GPU's NUMA node and allocates it.
+
+    Returns ``(ok, reason, numa_node)``.
+    """
+
+    cdef char why[512]
+    cdef int node = -1
+    cdef int status
+    why[0] = 0
+    with nogil:
+        status = fq_pooled_host_place_(<void *>address, nbytes, &node, why, sizeof(why))
+    return status == 0, why.decode(errors="replace"), int(node)
+
+
+def pooled_basis_release():
+    """Releases every reserved pooled basis array."""
+
+    fq_pooled_basis_release_()
+
+
+def pooled_basis_state():
+    """Returns ``(reserved, taken, [(device_bytes, host_bytes), ...])``."""
+
+    cdef int reserved = 0
+    cdef int taken = 0
+    cdef size_t device = 0
+    cdef size_t host = 0
+    fq_pooled_basis_counts_(&reserved, &taken)
+    parts = []
+    for i in range(reserved):
+        fq_pooled_basis_layout_(i, &device, &host)
+        parts.append((int(device), int(host)))
+    return int(reserved), int(taken), parts
 
 
 cdef void c_precond_gpu(
@@ -544,6 +651,7 @@ cdef void c_precond_gpu(
     except BaseException as exc:  # noqa: BLE001
         ctx.exc = exc
         ierr[0] = 1
+        _abort_if_distributed(ctx, "preconditioner")
 
 
 cdef void c_precond(
@@ -601,6 +709,7 @@ cdef void c_global_sum_real(
     except BaseException as exc:  # noqa: BLE001
         ctx.exc = exc
         ierr[0] = 1
+        _abort_if_distributed(ctx, "global sum")
 
 
 cdef void c_broadcast_real(
@@ -622,6 +731,7 @@ cdef void c_broadcast_real(
     except BaseException as exc:  # noqa: BLE001
         ctx.exc = exc
         ierr[0] = 1
+        _abort_if_distributed(ctx, "broadcast")
 
 
 cdef double _EPS23 = 4.0e-11
@@ -1004,7 +1114,12 @@ def eigsh(
         result[0][unconverged] = np.nan
         if return_eigenvectors:
             if use_gpu:
-                result.append(gpu_evecs[:, :k].copy(order="F"))
+                # No GPU copy: the pooled basis may still hold the GPU memory it
+                # would need. gpu_evecs has k columns, so this is all of it.
+                evecs_k = gpu_evecs[:, :k]
+                if not evecs_k.flags.f_contiguous:
+                    evecs_k = evecs_k.copy(order="F")
+                result.append(evecs_k)
             else:
                 result.append(np.array(evecs[:, :k], copy=True, order="F"))
             result[1][:, unconverged] = np.nan

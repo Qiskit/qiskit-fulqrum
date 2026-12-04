@@ -22,10 +22,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from .. import config
-from ..distributed.rank_agreement import check_same_choice, run_on_every_rank
+from ..distributed.rank_agreement import (
+    check_same_choice,
+    run_on_every_rank,
+)
 
 logger = logging.getLogger(__name__)
-__all__ = ["distributed_primme_eigsh", "is_primme_mpi_available"]
+__all__ = [
+    "distributed_primme_eigsh",
+    "is_primme_mpi_available",
+]
 
 
 def _load_backend():
@@ -229,7 +235,9 @@ def distributed_primme_eigsh(
     check_same_choice(
         H._comm, use_gpu, "GPU leg" if use_gpu else "host leg", "eigensolver leg"
     )
-    callbacks = _finish_callbacks(use_gpu, H, callbacks)
+    if not use_gpu:
+        _warn_pooled_basis_on_host_leg(H)
+    callbacks = _finish_callbacks(use_gpu, H, callbacks, options)
     started = time.perf_counter()
     try:
         result = run_primme(backend, H, options, callbacks)
@@ -239,6 +247,8 @@ def distributed_primme_eigsh(
             callbacks.primme_comm = None
         raise
     finally:
+        if callbacks.pooled_basis:
+            _release_pooled_basis(backend)
         if callbacks.primme_comm is not None:
             callbacks.primme_comm.Free()
             callbacks.primme_comm = None
@@ -250,7 +260,7 @@ def distributed_primme_eigsh(
             time.perf_counter() - started,
             extra={"gpu_rank": 0},
         )
-    return _host_result(result, use_gpu, options)
+    return _host_result(result, use_gpu, options, callbacks.host_evecs)
 
 
 @dataclass(frozen=True)
@@ -301,7 +311,8 @@ class SolverCallbacks:
     pinned_basis: bool = False
     primme_comm: object = None
     spec_matvec: bool = False
-    managed_basis: bool = False
+    pooled_basis: bool = False
+    host_evecs: np.ndarray | None = None
 
 
 def _check_operator(H):
@@ -390,12 +401,15 @@ def choose_leg(H, gpu, backend) -> bool:
     return use_gpu
 
 
-def make_callbacks(
-    use_gpu, H, options, precond_diag_local, v0_local
-) -> SolverCallbacks:
+def _warn_pooled_basis_on_host_leg(H) -> None:
+    """Warns on rank 0 that FQ_PRIMME_POOLED_BASIS has no effect on the host leg."""
 
-    callbacks = _local_callbacks(use_gpu, H, options, precond_diag_local, v0_local)
-    return _finish_callbacks(use_gpu, H, callbacks)
+    if config.read("FQ_PRIMME_POOLED_BASIS") and H._comm.Get_rank() == 0:
+        logger.warning(
+            "FQ_PRIMME_POOLED_BASIS requested, but the eigensolver runs on the host "
+            "leg (gpu_eigsh is off): the flag has no effect and the PRIMME basis "
+            "stays in host memory. Use the GPU leg for the pooled basis."
+        )
 
 
 def _local_callbacks(
@@ -408,14 +422,15 @@ def _local_callbacks(
     return _host_leg_local(H, n_local, precond_diag_local, v0_local)
 
 
-def _finish_callbacks(use_gpu, H, callbacks) -> SolverCallbacks:
+def _finish_callbacks(use_gpu, H, callbacks, options) -> SolverCallbacks:
 
     if not use_gpu:
         _host_leg_collective(H, callbacks)
-    elif callbacks.managed_basis:
-        _abort_on_rank_error(_warmup_managed_basis, H._comm, "warm-up matvec")(
+    elif callbacks.pooled_basis:
+        _abort_on_rank_error(_warmup_pooled_basis, H._comm, "warm-up matvec")(
             H, callbacks.gpu_matvec
         )
+        _reserve_pooled_basis(H, options)
     callbacks.gpu_matvec = _abort_on_rank_error(callbacks.gpu_matvec, H._comm, "matvec")
     callbacks.gpu_precond = _abort_on_rank_error(
         callbacks.gpu_precond, H._comm, "preconditioner"
@@ -425,6 +440,19 @@ def _finish_callbacks(use_gpu, H, callbacks) -> SolverCallbacks:
     return callbacks
 
 
+# PRIMME methods that need no local-size GPU arrays besides V and W; the others
+# allocate several more, which would not fit next to the pooled basis.
+_POOLED_BASIS_METHODS = frozenset(
+    {
+        "PRIMME_GD_Olsen_plusK",
+        "PRIMME_DEFAULT_MIN_MATVECS",
+        "PRIMME_GD",
+        "PRIMME_GD_plusK",
+        "PRIMME_Arnoldi",
+    }
+)
+
+
 def _gpu_leg_callbacks(
     H, n_local, options, precond_diag_local, v0_local
 ) -> SolverCallbacks:
@@ -432,24 +460,78 @@ def _gpu_leg_callbacks(
     import cupy  # noqa: PLC0415
 
     cupy.get_default_memory_pool().free_all_blocks()
-    managed_basis = bool(config.read("FQ_PRIMME_MANAGED_BASIS"))
-    if options.ncv:
-        _check_gpu_basis_fits(n_local, int(options.ncv), managed_basis)
+    pooled_basis = bool(config.read("FQ_PRIMME_POOLED_BASIS"))
+    if pooled_basis:
+        if not options.ncv:
+            raise ValueError(
+                "FQ_PRIMME_POOLED_BASIS needs ncv (the number of basis vectors), "
+                "which sets the size of the pooled basis"
+            )
+        if options.method not in _POOLED_BASIS_METHODS:
+            raise ValueError(
+                f"FQ_PRIMME_POOLED_BASIS does not support method={options.method!r}: "
+                "the pooled basis holds V and W only, and this method allocates "
+                "more vectors of the local size on the GPU during the solve. Use "
+                "one of " + ", ".join(sorted(_POOLED_BASIS_METHODS))
+            )
+        _check_coherent_host_link()
+    elif options.ncv:
+        _check_gpu_basis_fits(n_local, int(options.ncv))
     callbacks = SolverCallbacks(None, None)
-    callbacks.gpu_evecs = cupy.zeros(
-        (n_local, int(options.k)), dtype=cupy.float64, order="F"
-    )
-    if v0_local is not None:
-        callbacks.gpu_init_size = min(int(options.k), int(v0_local.shape[1]))
-        _copy_to_device_columns(v0_local, callbacks.gpu_evecs, callbacks.gpu_init_size)
+    k = int(options.k)
+    init_size = 0 if v0_local is None else min(k, int(v0_local.shape[1]))
+    if pooled_basis:
+        callbacks.host_evecs, callbacks.gpu_evecs = _abort_on_rank_error(
+            _host_evecs, H._comm, "eigenvector placement"
+        )(n_local, k)
+        if init_size:
+            callbacks.host_evecs[:, :init_size] = v0_local[:, :init_size]
+    else:
+        callbacks.gpu_evecs = cupy.zeros((n_local, k), dtype=cupy.float64, order="F")
+        if init_size:
+            _copy_to_device_columns(v0_local, callbacks.gpu_evecs, init_size)
+    callbacks.gpu_init_size = init_size
     if precond_diag_local is not None:
         callbacks.gpu_precond = _make_gpu_precond(precond_diag_local, n_local)
-    callbacks.gpu_matvec = _make_gpu_block_matvec(H, n_local, stage=managed_basis)
-    callbacks.managed_basis = managed_basis
-    # The managed basis budget is measured from free device memory: give back
-    # blocks that the setup left in the pool.
+    callbacks.gpu_matvec = _make_gpu_block_matvec(H, n_local, stage=pooled_basis)
+    callbacks.pooled_basis = pooled_basis
+    # The basis budget is free GPU memory, so return CuPy's cached blocks.
     cupy.get_default_memory_pool().free_all_blocks()
     return callbacks
+
+
+def _host_evecs(n_local: int, k: int):
+    """Returns host and device views of PRIMME's eigenvector array in host memory.
+
+    PRIMME uses it little during the solve, so keeping it on the host leaves
+    one more local vector of GPU memory per eigenpair for the basis.
+    """
+    import mmap  # noqa: PLC0415
+
+    import cupy  # noqa: PLC0415
+
+    count = int(n_local) * int(k)
+    nbytes = count * 8
+    buf = mmap.mmap(-1, max(nbytes, 1), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    host = np.frombuffer(buf, dtype=np.float64, count=count).reshape(
+        (int(n_local), int(k)), order="F"
+    )
+    if nbytes:
+        ok, why, _ = _load_backend().pooled_host_place(host.ctypes.data, nbytes)
+        if not ok:
+            raise MemoryError(
+                f"placing PRIMME's eigenvectors in host memory failed: {why}"
+            )
+    memory = cupy.cuda.UnownedMemory(
+        host.ctypes.data, nbytes, host, cupy.cuda.Device().id
+    )
+    device = cupy.ndarray(
+        host.shape,
+        dtype=cupy.float64,
+        memptr=cupy.cuda.MemoryPointer(memory, 0),
+        order="F",
+    )
+    return host, device
 
 
 _HOST_COPY_ROWS = 1 << 22
@@ -466,18 +548,49 @@ def _copy_to_device_columns(host, device, columns: int):
             device[r0 : r0 + m, j].set(buf[:m])
 
 
-def _check_gpu_basis_fits(n_local: int, ncv: int, managed_basis: bool):
+# CUDA runtime device attribute (cudaDevAttrPageableMemoryAccessUsesHostPageTables).
+_CUDA_ATTR_PAGEABLE_USES_HOST_PAGE_TABLES = 100
+
+
+def _check_coherent_host_link() -> None:
+    """Raises unless the GPU reads ordinary host memory directly (NVLink-C2C).
+
+    The pooled basis relies on it; over PCIe the GPU either cannot read such
+    memory or copies it to the GPU on access.
+    """
+
+    import cupy  # noqa: PLC0415
+
+    try:
+        value = int(
+            cupy.cuda.runtime.deviceGetAttribute(
+                _CUDA_ATTR_PAGEABLE_USES_HOST_PAGE_TABLES, cupy.cuda.Device().id
+            )
+        )
+    except cupy.cuda.runtime.CUDARuntimeError:
+        value = 0
+    if value != 1:
+        raise RuntimeError(
+            "FQ_PRIMME_POOLED_BASIS needs a GPU that reads host memory directly over "
+            "NVLink-C2C (GH200, GB200); this GPU does not "
+            "(cudaDevAttrPageableMemoryAccessUsesHostPageTables is not 1). Unset "
+            "FQ_PRIMME_POOLED_BASIS."
+        )
+
+
+def _check_gpu_basis_fits(n_local: int, ncv: int):
 
     import cupy  # noqa: PLC0415
 
     _free, _total = cupy.cuda.runtime.memGetInfo()
     _need = 2 * n_local * ncv * 8
-    if _need > 0.95 * _free and not managed_basis:
+    if _need > 0.95 * _free:
         raise RuntimeError(
             f"GPU PRIMME path: device basis V+W needs ~{_need / 1e9:.1f} "
             f"GB but only {_free / 1e9:.1f} GB HBM is free on this "
             f"rank. Use ncv <= {int(0.95 * _free / (16 * n_local))}, "
-            "use more ranks, or pass gpu=False."
+            "use more ranks, set FQ_PRIMME_POOLED_BASIS=1 on an NVLink-C2C GPU, "
+            "or pass gpu=False."
         )
 
 
@@ -617,18 +730,23 @@ def run_primme(backend, H, options, callbacks):
     )
 
 
-def _host_result(result, use_gpu, options):
+def _host_result(result, use_gpu, options, host_evecs=None):
 
     if use_gpu and options.return_eigenvectors:
         import cupy  # noqa: PLC0415
 
+        def to_host(part):
+            if not isinstance(part, cupy.ndarray):
+                return part
+            if host_evecs is not None and part.ndim == 2:
+                cupy.cuda.Device().synchronize()  # PRIMME's last writes to it
+                return host_evecs[:, : part.shape[1]]  # same memory, no copy
+            return cupy.asnumpy(part)
+
         if isinstance(result, tuple):
-            result = tuple(
-                cupy.asnumpy(part) if isinstance(part, cupy.ndarray) else part
-                for part in result
-            )
-        elif isinstance(result, cupy.ndarray):
-            result = cupy.asnumpy(result)
+            result = tuple(to_host(part) for part in result)
+        else:
+            result = to_host(result)
     if (
         options.return_stats
         and isinstance(result, tuple)
@@ -716,6 +834,9 @@ def _make_gpu_block_matvec(H, n_local: int, stage: bool = False):
     _wrap = _device_vector_wrapper(n_local)
     d_x = cupy.empty(int(n_local), dtype=cupy.float64) if stage else None
     d_y = cupy.empty(int(n_local), dtype=cupy.float64) if stage else None
+    # A kernel, not a CUDA copy: a column of a pooled basis array can span its
+    # GPU and host parts, and a CUDA copy fails across that boundary.
+    copy = cupy.ElementwiseKernel("float64 x", "float64 y", "y = x", "fq_basis_copy")
 
     def _block_matvec(x_ptr, ldx, y_ptr, ldy, block_size):
 
@@ -724,9 +845,9 @@ def _make_gpu_block_matvec(H, n_local: int, stage: bool = False):
             x_j = _wrap(int(x_ptr) + 8 * int(ldx) * j)
             y_j = _wrap(int(y_ptr) + 8 * int(ldy) * j)
             if stage:
-                d_x[...] = x_j
+                copy(x_j, d_x)
                 H._matvec(d_x, out=d_y)
-                y_j[...] = d_y
+                copy(d_y, y_j)
             else:
                 H._matvec(x_j, out=y_j)
         cupy.cuda.runtime.deviceSynchronize()
@@ -735,17 +856,16 @@ def _make_gpu_block_matvec(H, n_local: int, stage: bool = False):
     return _block_matvec
 
 
-# Device memory kept free by the managed basis after the warm-up matvec, in GiB.
-_WARMUP_RESERVE_GIB = 4.0
+# GPU memory the pooled basis leaves free by default (FQ_PRIMME_HBM_RESERVE_GB), in GiB.
+_DEFAULT_HBM_RESERVE_GIB = 4.0
+_GIB = 1 << 30
 
 
-def _warmup_managed_basis(H, matvec):
-    """Run one matvec before PRIMME allocates a managed basis.
+def _warmup_pooled_basis(H, matvec):
+    """Runs one matvec so that the operator allocates its buffers first.
 
-    The operator allocates some buffers in its first matvec. After this one,
-    free device memory is close to its steady-state value, so the eigen basis
-    can take all of it (but a small reserve) instead of staying partly in host
-    memory. Every rank calls it.
+    Free GPU memory is then close to its value during the solve, so the basis
+    can take all of it but the reserve.
     """
     import cupy  # noqa: PLC0415
 
@@ -754,7 +874,155 @@ def _warmup_managed_basis(H, matvec):
     H._matvec(d_x, out=d_y)
     cupy.cuda.runtime.deviceSynchronize()
     cupy.get_default_memory_pool().free_all_blocks()
-    _load_backend().managed_basis_set_reserve(_WARMUP_RESERVE_GIB)
+
+
+def _cpus_off_gpu_node(node: int) -> bool:
+    """Whether this process may run on CPUs outside its GPU's NUMA node ``node``."""
+
+    if node < 0:
+        return False
+    try:
+        with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+            text = f.read().strip()
+        cpus = set()
+        for part in text.split(","):
+            first, _, last = part.partition("-")
+            cpus.update(range(int(first), int(last or first) + 1))
+    except (OSError, ValueError):
+        return False
+    return not os.sched_getaffinity(0) <= cpus
+
+
+def _reserve_pooled_basis(H, options) -> None:
+    """Reserves V and W (``n_local x ncv`` each) on every rank before PRIMME starts.
+
+    Reserving before the solve lets all ranks raise the same error together; a
+    failure inside PRIMME would leave the other ranks waiting. Rank 0 warns about
+    NUMA nodes short of free memory but does not stop: the kernel may still
+    reclaim enough. Collective: call it on every rank.
+    """
+    import socket  # noqa: PLC0415
+
+    import cupy  # noqa: PLC0415
+
+    backend = _load_backend()
+    nbytes = int(H.n_local) * int(options.ncv) * 8
+    budget_gib = config.read("FQ_PRIMME_HBM_BUDGET_GB")
+    if budget_gib is not None:
+        budget = int(float(budget_gib) * _GIB)
+    else:
+        reserve_gib = config.read("FQ_PRIMME_HBM_RESERVE_GB")
+        reserve = (
+            _DEFAULT_HBM_RESERVE_GIB if reserve_gib is None else float(reserve_gib)
+        )
+        free, _total = cupy.cuda.runtime.memGetInfo()
+        budget = max(0, int(free) - int(reserve * _GIB))
+    hostname = socket.gethostname()
+    plan = tuple(backend.pooled_basis_plan(nbytes, 2, budget))
+    plans = H._comm.allgather((hostname,) + plan)
+    failed, short = _pooled_basis_plan_problems(plans)
+    if failed:
+        raise RuntimeError(
+            "could not place the pooled PRIMME basis: " + "; ".join(failed)
+        )
+    if short and H._comm.Get_rank() == 0:
+        logger.warning(
+            "pooled PRIMME basis: %s. Placing the host part can take minutes while "
+            "the kernel reclaims memory; if too little is reclaimable, the job ends "
+            "out of memory or with a node failure (see GPU_USER_GUIDE.md)",
+            "; ".join(short),
+        )
+    ok, why = backend.pooled_basis_reserve(nbytes, 2, budget)
+    _reserved, _taken, parts = backend.pooled_basis_state()
+    report = (
+        bool(ok),
+        why,
+        hostname,
+        sum(device for device, _host in parts),
+        sum(host for _device, host in parts),
+        _cpus_off_gpu_node(plan[3]),
+    )
+    reports = H._comm.allgather(report)
+    failed = [
+        f"rank {rank} ({host}): {text}"
+        for rank, (good, text, host, *_rest) in enumerate(reports)
+        if not good
+    ]
+    if failed:
+        if ok:
+            backend.pooled_basis_release()
+        raise RuntimeError(
+            "could not place the pooled PRIMME basis: "
+            + "; ".join(failed)
+            + ". Use more ranks or nodes, a smaller ncv, or nodes with more free memory"
+        )
+    if H._comm.Get_rank() == 0:
+        devices = [rep[3] / _GIB for rep in reports]
+        hosts = [rep[4] / _GIB for rep in reports]
+        logger.info(
+            "PRIMME pooled basis: 2 arrays of %.1f GiB per rank; GPU part %.1f-%.1f "
+            "GiB, host part %.1f-%.1f GiB per rank",
+            nbytes / _GIB,
+            min(devices),
+            max(devices),
+            min(hosts),
+            max(hosts),
+            extra={"gpu_rank": 0},
+        )
+        off = [rank for rank, rep in enumerate(reports) if rep[5]]
+        if off:
+            logger.warning(
+                "%d rank(s) may run on CPUs outside the host NUMA node of their GPU "
+                "(ranks %s); bind each rank to the CPUs of its GPU's NUMA node, as "
+                "shown by nvidia-smi topo -m",
+                len(off),
+                ", ".join(map(str, off[:16])) + (" ..." if len(off) > 16 else ""),
+            )
+
+
+def _pooled_basis_plan_problems(plans):
+    """Returns ``(failed, short)`` messages for the gathered plans.
+
+    ``plans[rank] = (host, ok, reason, host_bytes, numa_node, node_free)``.
+    ``failed``: ranks that cannot plan. ``short``: NUMA nodes whose ranks need
+    more than the free memory (lowest reading), which excludes reclaimable memory.
+    """
+    failed = [
+        f"rank {rank} ({host}): {reason}"
+        for rank, (host, ok, reason, *_rest) in enumerate(plans)
+        if not ok
+    ]
+    short = []
+    demand, free, ranks = {}, {}, {}
+    for host, ok, _reason, host_bytes, node, node_free in plans:
+        if not ok or node < 0 or node_free < 0:
+            continue
+        key = (host, node)
+        demand[key] = demand.get(key, 0) + host_bytes
+        free[key] = min(free.get(key, node_free), node_free)
+        ranks[key] = ranks.get(key, 0) + 1
+    for key in sorted(demand):
+        if demand[key] > free[key]:
+            host, node = key
+            short.append(
+                f"{host} NUMA node {node}: {ranks[key]} rank(s) need "
+                f"{demand[key] / _GIB:.1f} GiB of host memory, {free[key] / _GIB:.1f} GiB free"
+            )
+    return failed, short
+
+
+def _release_pooled_basis(backend) -> None:
+    """Releases the pooled basis; warns if PRIMME did not take all of it."""
+
+    reserved, taken, _parts = backend.pooled_basis_state()
+    if reserved and taken < reserved:
+        logger.warning(
+            "PRIMME took %d of the %d pooled basis arrays (a basis array of another "
+            "size was allocated in GPU memory instead)",
+            taken,
+            reserved,
+        )
+    backend.pooled_basis_release()
 
 
 class _HostDirectMatvec:

@@ -157,7 +157,7 @@ def test_invalid_configuration_does_not_mutate_logging(kwargs):
 
 
 def test_console_diagnostic_defaults_are_off():
-    for name in ("FQ_HBM_LOG", "FQ_RDM_VERBOSE", "FQ_PRIMME_MANAGED_BASIS_LOG"):
+    for name in ("FQ_HBM_LOG", "FQ_RDM_VERBOSE", "FQ_PRIMME_POOLED_BASIS_LOG"):
         assert config.read(name, {}) is False
 
 
