@@ -638,8 +638,8 @@ FLAGS = (
         5,
         TUNABLE,
         "bool",
-        True,
-        "Store the host PRIMME basis and its Hamiltonian products in page-locked host memory for direct GPU transfers.",
+        False,
+        "Keep the host-leg PRIMME basis (gpu_eigsh=0) in page-locked memory for faster GPU transfers. Off by default: page-locked memory cannot be reclaimed, and a basis larger than free memory can hang the node; see GPU_USER_GUIDE.md.",
     ),
     _flag(
         "FQ_PRIMME_OVERLAP_MATVEC",
