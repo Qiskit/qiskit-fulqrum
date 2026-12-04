@@ -75,7 +75,7 @@ srun --mpi=pmix --kill-on-bad-exit=1 --cpu-bind=cores bash -c '
   # CPU threads per rank for operator construction and BLAS.
   export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
   export OPENBLAS_NUM_THREADS=$SLURM_CPUS_PER_TASK
-  export OMP_PROC_BIND=close
+  export OMP_PROC_BIND=false
   export OMP_PLACES=cores
 
   exec python3 "$SCRIPT_DIR/run_fulqrum_gpu_diagonalization.py" "$@"
