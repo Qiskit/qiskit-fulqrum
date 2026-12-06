@@ -177,6 +177,7 @@ def build_tile_tables(
     source_coords: dict,
     flip_masks: dict,
     options: TableOptions,
+    threads: int = 1,
 ) -> tuple:
 
     started = time.perf_counter()
@@ -189,12 +190,20 @@ def build_tile_tables(
     beta = {coord_beta: beta_tables(self_tables["beta2"], self_tables["beta4"])}
     for coord in sorted(alpha_peers):
         built = _build_axis_connection_tables(
-            alpha_bra, alpha_peers[coord], flip_masks["alpha2"], flip_masks["alpha4"]
+            alpha_bra,
+            alpha_peers[coord],
+            flip_masks["alpha2"],
+            flip_masks["alpha4"],
+            threads,
         )
         alpha[coord] = alpha_tables(built["csr2"], built["csr4"], alpha_bra, options)
     for coord in sorted(beta_peers):
         built = _build_axis_connection_tables(
-            beta_bra, beta_peers[coord], flip_masks["beta2"], flip_masks["beta4"]
+            beta_bra,
+            beta_peers[coord],
+            flip_masks["beta2"],
+            flip_masks["beta4"],
+            threads,
         )
         beta[coord] = beta_tables(built["csr2"], built["csr4"])
     host_seconds = time.perf_counter() - started

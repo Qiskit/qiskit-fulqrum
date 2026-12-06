@@ -228,6 +228,26 @@ def test_connection_tables_with_two_words_use_dense(monkeypatch):
     assert int(axis["csr2"][0][-1]) > 0
 
 
+def test_axis_tables_forward_threads_and_match_single_thread(monkeypatch):
+    _bra, _src, bra_words, src_words = problem(70, 21)
+    seen = []
+    original = construction._build_tile_flip_csr_hybrid
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("threads"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(construction, "_build_tile_flip_csr_hybrid", spy)
+    serial = construction._build_axis_connection_tables(bra_words, src_words, [], [])
+    threaded = construction._build_axis_connection_tables(
+        bra_words, src_words, [], [], threads=3
+    )
+    assert seen == [1, 1, 3, 3]
+    for key in ("csr2", "csr4"):
+        for got, want in zip(threaded[key], serial[key]):
+            np.testing.assert_array_equal(got, want)
+
+
 def test_single_word_axis_tables_without_masks_stay_empty():
     values = np.array([0b0011, 0b0101, 0b0110], dtype=np.uint64)
     axis = construction._build_axis_connection_tables(values, values, [], [])

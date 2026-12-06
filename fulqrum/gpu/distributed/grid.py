@@ -14,14 +14,18 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 
 from .dist_matvec import TileClass, _split_ranges_even
 from .rank_agreement import raise_on_every_rank
-from .tile_discovery import _tile_source_needed
+from .tile_discovery import (
+    _contains_rows,
+    _tile_has_connection_hybrid,
+    _tile_has_popcount,
+)
 
 Range = tuple[int, int]
 Tile = tuple[int, int, int, int, int, int]
@@ -127,6 +131,8 @@ class _ScanInput:
     beta_strings: np.ndarray
     flip_masks: dict
     threads: int
+    # Per-range connection flags, shared by every scan of this rank.
+    flags: dict = field(default_factory=dict, compare=False, repr=False)
 
     def bra(self) -> tuple[np.ndarray, np.ndarray]:
 
@@ -138,37 +144,88 @@ class _ScanInput:
         a0, a1, b0, b1, _coord_alpha, _coord_beta = self.grid.tile(source)
         if tile_class is None:
             tile_class = self.grid.tile_class(self.rank, source)
-        return source, tile_class, self.alpha_strings[a0:a1], self.beta_strings[b0:b1]
+        return (
+            source,
+            tile_class,
+            self.alpha_strings[a0:a1],
+            self.beta_strings[b0:b1],
+            (a0, a1),
+            (b0, b1),
+        )
+
+
+def _range_flags(bra, src, masks, threads: int) -> tuple:
+    """Whether a source range shares strings with, or is one or two flips from, a bra range."""
+
+    shares = _contains_rows(bra, src)
+    if masks is None:
+        two = _tile_has_popcount(bra, src, (2,), threads=threads)
+        four = _tile_has_popcount(bra, src, (4,), threads=threads)
+    else:
+        two = _tile_has_connection_hybrid(bra, src, 2, masks[0], threads=threads)
+        four = _tile_has_connection_hybrid(bra, src, 4, masks[1], threads=threads)
+    return shares, two, four
+
+
+def _source_needed(alpha: tuple, beta: tuple) -> bool:
+
+    a0, a2, a4 = alpha
+    b0, b2, b4 = beta
+    if a0 and b0:
+        return True
+    return (b0 and (a2 or a4)) or (a0 and (b2 or b4)) or (a2 and b2)
 
 
 def _scan(scan: _ScanInput, items: list) -> dict:
+    """Classify the source tiles a rank needs.
+
+    A tile's connection flags depend on one alpha range and one beta range
+    only, so each distinct range is scanned once and the per-source answer is a
+    boolean combination of the two.
+    """
 
     if not items:
         return {}
     alpha_bra, beta_bra = scan.bra()
+    masks = scan.flip_masks
+    axes = {
+        "alpha": (
+            alpha_bra,
+            None if masks is None else (masks["alpha2"], masks["alpha4"]),
+        ),
+        "beta": (
+            beta_bra,
+            None if masks is None else (masks["beta2"], masks["beta4"]),
+        ),
+    }
+    wanted = {}
+    for _source, _tile_class, alpha_src, beta_src, alpha_key, beta_key in items:
+        wanted.setdefault(("alpha", alpha_key), alpha_src)
+        wanted.setdefault(("beta", beta_key), beta_src)
+    todo = [(key, src) for key, src in wanted.items() if key not in scan.flags]
     threads = max(1, int(scan.threads))
     per_check = min(threads, 4)
-    workers = max(1, min(len(items), threads // per_check))
+    workers = max(1, min(len(todo), threads // per_check))
 
-    def check(item):
+    def compute(entry):
 
-        source, tile_class, alpha_source, beta_source = item
-        needed = _tile_source_needed(
-            alpha_bra,
-            beta_bra,
-            alpha_source,
-            beta_source,
-            scan.flip_masks,
-            threads=per_check,
-        )
-        return (source, tile_class) if needed else None
+        (axis, _range), src = entry
+        bra, axis_masks = axes[axis]
+        return entry[0], _range_flags(bra, src, axis_masks, per_check)
 
     if workers <= 1:
-        results = [check(item) for item in items]
+        computed = [compute(entry) for entry in todo]
     else:
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            results = list(executor.map(check, items))
-    return {result[0]: result[1] for result in results if result is not None}
+            computed = list(executor.map(compute, todo))
+    scan.flags.update(computed)
+    return {
+        source: tile_class
+        for source, tile_class, _a, _b, alpha_key, beta_key in items
+        if _source_needed(
+            scan.flags[("alpha", alpha_key)], scan.flags[("beta", beta_key)]
+        )
+    }
 
 
 def _signatures(scan: _ScanInput) -> tuple[int, int]:

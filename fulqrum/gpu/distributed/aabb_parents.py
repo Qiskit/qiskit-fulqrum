@@ -208,19 +208,17 @@ def alpha_task_words(off, lengths, pack, n_out):
     pack = np.asarray(pack, dtype=np.uint64)
     if len(lengths) < n_out:
         raise ValueError("SELL lengths shorter than the output alpha count")
-    rows, cols = [], []
-    for a in range(int(n_out)):
-        n = int(lengths[a])
-        if n:
-            idx = off[a >> 5] + (np.arange(n, dtype=np.int64) << 5) + (a & 31)
-            rows.append(np.full(n, a, dtype=np.int64))
-            cols.append(idx)
-    if not rows:
+    n_out = int(n_out)
+    counts_in = lengths[:n_out]
+    total = int(counts_in.sum())
+    if not total:
         return np.empty(0, dtype=np.uint64), np.stack(
             [np.arange(n_out), np.zeros(n_out), np.zeros(n_out)], axis=1
         ).astype(np.int32)
-    rows = np.concatenate(rows)
-    words = pack[np.concatenate(cols)]
+    rows = np.repeat(np.arange(n_out, dtype=np.int64), counts_in)
+    starts = np.cumsum(counts_in) - counts_in
+    within = np.arange(total, dtype=np.int64) - np.repeat(starts, counts_in)
+    words = pack[off[rows >> 5] + (within << 5) + (rows & 31)]
     ja = (words & np.uint64(0xFFFFFFFF)).astype(np.int64)
     keep = ja < 2**31
     rows, words = rows[keep], words[keep]
@@ -285,14 +283,30 @@ def parent_plan_score(plan):
     )
 
 
+def parent_plans(alpha, off, lengths, pack, num_alpha, min_parent, kinds) -> list:
+    """One plan per kind; the kind-independent work is done once."""
+
+    kinds = tuple(kinds)
+    for kind in kinds:
+        _check_parent_arguments(alpha, num_alpha, min_parent, kind)
+    prepared = (
+        _parent_prepare(alpha, off, lengths, pack, num_alpha)
+        if len(kinds) > 1
+        else None
+    )
+    return [
+        parent_plan(
+            alpha, off, lengths, pack, num_alpha, min_parent, kind=kind, prepared=prepared
+        )
+        for kind in kinds
+    ]
+
+
 def choose_parent_plan(alpha, off, lengths, pack, num_alpha, min_parent=8, kind="auto"):
 
     if kind != "auto":
         return parent_plan(alpha, off, lengths, pack, num_alpha, min_parent, kind=kind)
-    plans = [
-        parent_plan(alpha, off, lengths, pack, num_alpha, min_parent, kind=k)
-        for k in PARENT_KINDS
-    ]
+    plans = parent_plans(alpha, off, lengths, pack, num_alpha, min_parent, PARENT_KINDS)
     best = max(plans, key=parent_plan_score)
     best["stats"]["alternative_selected_edges"] = min(
         p["stats"]["selected_edges"] for p in plans
@@ -422,13 +436,12 @@ def degree_sorted_sell(off, lengths, pack):
     return new_off, new_len, new_pack, order.astype(np.int32)
 
 
-def parent_plan(alpha, off, lengths, pack, num_alpha, min_parent=8, kind="union"):
+def _parent_prepare(alpha, off, lengths, pack, num_alpha):
+    """The part of ``parent_plan`` that does not depend on the grouping kind."""
 
     import numpy as np
 
     from ..common.wide import (
-        WORD_BITS,
-        below_parity_w,
         between_mask_w,
         popcount_w,
         single_bit_index_w,
@@ -437,13 +450,6 @@ def parent_plan(alpha, off, lengths, pack, num_alpha, min_parent=8, kind="union"
 
     alpha = np.asarray(alpha)
     width = alpha.shape[1] if alpha.ndim == 2 else 1
-    limit = WORD_BITS * width
-    if not isinstance(num_alpha, (int, np.integer)) or not 2 <= num_alpha <= limit:
-        raise ValueError(f"num_alpha must be in [2, {limit}]")
-    if not isinstance(min_parent, (int, np.integer)) or not 2 <= min_parent <= 32:
-        raise ValueError("min_parent must be in [2, 32]")
-    if kind not in PARENT_KINDS:
-        raise ValueError("kind must be union or intersection")
     if (
         alpha.ndim not in (1, 2)
         or (alpha.size and alpha.dtype.kind not in "iu")
@@ -481,6 +487,75 @@ def parent_plan(alpha, off, lengths, pack, num_alpha, min_parent=8, kind="union"
     lo, hi = np.minimum(p, q), np.maximum(p, q)
     expected_pid = lo * (2 * int(num_alpha) - lo - 1) // 2 + hi - lo - 1
     sign = (w >> np.uint64(48)).astype(np.uint16).view(np.int16)
+    return (
+        alpha,
+        populations,
+        rows,
+        words,
+        live,
+        r,
+        j,
+        p,
+        q,
+        pid,
+        expected_pid,
+        sign,
+        unions,
+    )
+
+
+def _check_parent_arguments(alpha, num_alpha, min_parent, kind) -> None:
+
+    import numpy as np
+
+    from ..common.wide import WORD_BITS
+
+    alpha = np.asarray(alpha)
+    width = alpha.shape[1] if alpha.ndim == 2 else 1
+    limit = WORD_BITS * width
+    if not isinstance(num_alpha, (int, np.integer)) or not 2 <= num_alpha <= limit:
+        raise ValueError(f"num_alpha must be in [2, {limit}]")
+    if not isinstance(min_parent, (int, np.integer)) or not 2 <= min_parent <= 32:
+        raise ValueError("min_parent must be in [2, 32]")
+    if kind not in PARENT_KINDS:
+        raise ValueError("kind must be union or intersection")
+
+
+def parent_plan(
+    alpha, off, lengths, pack, num_alpha, min_parent=8, kind="union", prepared=None
+):
+    """Plan parent groups of one kind.
+
+    ``prepared`` is the result of ``_parent_prepare`` for the same inputs; pass
+    it to plan several kinds without repeating the kind-independent work.
+    """
+
+    import numpy as np
+
+    from ..common.wide import (
+        below_parity_w,
+        single_bit_index_w,
+        unique_w,
+    )
+
+    _check_parent_arguments(alpha, num_alpha, min_parent, kind)
+    if prepared is None:
+        prepared = _parent_prepare(alpha, off, lengths, pack, num_alpha)
+    (
+        alpha,
+        populations,
+        rows,
+        words,
+        live,
+        r,
+        j,
+        p,
+        q,
+        pid,
+        expected_pid,
+        sign,
+        unions,
+    ) = prepared
     if kind == "union":
         parents_of_edges = unions
         tr = below_parity_w(unions, p).astype(np.int16)

@@ -60,3 +60,47 @@ def test_group_tables_are_uint32():
     sizes = np.array([2, 4], dtype=np.uint8)
     tables = _build_grp_pos_tables(inds, sizes, None, np.array([2, 3]))
     assert tables[1].dtype == np.uint32 and tables[5].dtype == np.uint32
+
+
+def _direct_integral_reference(
+    gpu_data, grp_offdiag_inds, grp_offdiag_sizes, num_groups, num_alpha
+):
+    ladder_ptrs = np.asarray(gpu_data["grp_ladder_ptrs"]).flatten().astype(np.int64)
+    lo = int(gpu_data["ladder_offset"])
+    coeffs_re = np.asarray(gpu_data["term_coeffs_re"], dtype=np.float64)
+    real_phase = np.asarray(gpu_data["term_real_phase"], dtype=np.int8)
+    direct = np.zeros(num_groups, dtype=np.float64)
+    for g in range(num_groups):
+        if int(grp_offdiag_sizes[g]) != 4:
+            continue
+        inds = grp_offdiag_inds[g, :4]
+        if sum(1 for idx in inds if int(idx) < num_alpha) != 2:
+            continue
+        for ri in range(lo - 1):
+            t0 = int(ladder_ptrs[g * lo + ri])
+            t1 = int(ladder_ptrs[g * lo + ri + 1])
+            if t0 < t1:
+                direct[g] = float(coeffs_re[t0]) * float(real_phase[t0])
+                break
+    return direct
+
+
+def test_direct_integral_tables_match_the_per_group_loop():
+    from fulqrum.gpu.distributed.term_tables import _build_direct_integral_tables
+
+    rng = np.random.default_rng(7)
+    for lo, groups, width in ((4, 300, 6), (3, 120, 4), (5, 1, 5), (4, 0, 4)):
+        sizes = rng.choice(np.array([0, 2, 4], dtype=np.uint8), size=groups)
+        inds = rng.integers(0, 12, size=(groups, max(width, 1)), dtype=np.uint8)
+        steps = rng.integers(0, 3, size=groups * lo) * (rng.random(groups * lo) < 0.4)
+        ptrs = np.concatenate([[0], np.cumsum(steps)]).astype(np.uint32)
+        terms = int(ptrs[-1]) + 1
+        gpu_data = {
+            "grp_ladder_ptrs": ptrs,
+            "ladder_offset": lo,
+            "term_coeffs_re": rng.normal(size=terms),
+            "term_real_phase": rng.choice(np.array([-1, 1], dtype=np.int8), size=terms),
+        }
+        want = _direct_integral_reference(gpu_data, inds, sizes, groups, 6)
+        _, got = _build_direct_integral_tables(gpu_data, inds, sizes, groups, 6)
+        np.testing.assert_array_equal(got, want)

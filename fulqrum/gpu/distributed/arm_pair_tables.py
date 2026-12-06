@@ -178,11 +178,15 @@ def csr_to_sell_values(values, ptr, off, lengths):
     n = len(lengths)
     if len(ptr) != n + 1 or not np.array_equal(np.diff(ptr), lengths):
         raise ValueError("CSR row lengths disagree with SELL lengths")
-    rows = np.repeat(np.arange(n, dtype=np.int64), lengths)
-    k = np.arange(int(ptr[-1]), dtype=np.int64) - ptr[rows]
     from .tile_tables import SELL_SLICE_ROWS
 
-    slot = off[rows // SELL_SLICE_ROWS] + k * SELL_SLICE_ROWS + rows % SELL_SLICE_ROWS
+    # slot = off[row // S] + (i - ptr[row]) * S + row % S for entry i of a row;
+    # everything except i * S is constant along a row, so it is built per row.
+    rows = np.arange(n, dtype=np.int64)
+    row_base = off[rows // SELL_SLICE_ROWS] + rows % SELL_SLICE_ROWS
+    row_base -= ptr[:-1] * SELL_SLICE_ROWS
+    slot = np.repeat(row_base, lengths)
+    slot += np.arange(int(ptr[-1]), dtype=np.int64) * SELL_SLICE_ROWS
     out = np.zeros(int(off[-1]), dtype=np.float64)
     out[slot] = np.asarray(values, dtype=np.float64)[: int(ptr[-1])]
     return out

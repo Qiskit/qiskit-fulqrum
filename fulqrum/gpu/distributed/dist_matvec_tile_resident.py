@@ -80,7 +80,7 @@ from .aabb_parents import (
     parent_kind,
     parent_masks,
     parent_options,
-    parent_plan,
+    parent_plans,
     remote_alpha_mode,
     remote_beta_options,
     validate_clique_plan,
@@ -2323,6 +2323,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
             source_coords,
             self._flip_masks,
             options,
+            threads=self._build_threads,
         )
         self._aabb_csr_bytes += self._tile_tables.cross_sector_bytes()
         timing = self._construction_timing
@@ -2861,16 +2862,13 @@ class TileGPUResidentHamiltonian(LinearOperator):
             host_tables = [cupy.asnumpy(t) for t in tables]
             kind = getattr(self, "_aabb_parent_kind", "union")
             kinds = ("union", "intersection") if kind == "auto" else (kind,)
-            plans = [
-                parent_plan(
-                    self._alpha_bra,
-                    *host_tables,
-                    self._num_alpha,
-                    self._aabb_parent_min,
-                    kind=k,
-                )
-                for k in kinds
-            ]
+            plans = parent_plans(
+                self._alpha_bra,
+                *host_tables,
+                self._num_alpha,
+                self._aabb_parent_min,
+                kinds,
+            )
             plan = max(
                 plans,
                 key=lambda p: (

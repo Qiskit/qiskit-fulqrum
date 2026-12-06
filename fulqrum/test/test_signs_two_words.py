@@ -496,3 +496,106 @@ def test_single_bit_index_and_low_parity_across_words():
 def test_string_hash_tables_reject_two_word_strings():
     with pytest.raises(AssertionError):
         _build_hash_table_simple(np.zeros((4, 2), dtype=np.uint64))
+
+
+@pytest.mark.parametrize("n", SIZES)
+def test_auto_parent_plan_equals_the_best_of_the_independent_kinds(n):
+    from fulqrum.gpu.distributed.aabb_parents import (
+        choose_parent_plan,
+        parent_plan_score,
+    )
+
+    rng = random.Random(n + 100)
+    values = clique_strings(rng, n, 6, 9, "union")
+    off, lengths, pack = single_edges(values, n)
+    alpha = wide.pack_values(values, n)
+    independent = [
+        parent_plan(alpha, off, lengths, pack, n, 8, kind)
+        for kind in ("union", "intersection")
+    ]
+    best = max(independent, key=parent_plan_score)
+    got = choose_parent_plan(alpha, off, lengths, pack, n, 8, "auto")
+    for key in ("parent_ptr", "members", "residual_off", "residual_lengths"):
+        np.testing.assert_array_equal(got[key], best[key])
+    np.testing.assert_array_equal(got["residual_pack"], best["residual_pack"])
+    for key, value in best["stats"].items():
+        assert got["stats"][key] == value
+
+
+def test_alpha_task_words_matches_the_per_row_loop():
+    from fulqrum.gpu.distributed.aabb_parents import alpha_task_words
+
+    rng = np.random.default_rng(3)
+    n = 100
+    lengths = rng.integers(0, 6, size=n) * (rng.random(n) < 0.7)
+    widths = np.zeros(((n + 31) // 32) * 32, dtype=np.int64)
+    widths[:n] = lengths
+    widths = widths.reshape(-1, 32).max(axis=1)
+    off = np.r_[0, np.cumsum(widths * 32)].astype(np.int64)
+    pack = rng.integers(0, 2**63, size=int(off[-1]), dtype=np.uint64)
+    pack[rng.random(len(pack)) < 0.1] |= np.uint64(0xFFFFFFFF)
+    for n_out in (n, 70, 1):
+        rows, cols = [], []
+        for a in range(n_out):
+            count = int(lengths[a])
+            if count:
+                rows.append(np.full(count, a, dtype=np.int64))
+                cols.append(off[a >> 5] + (np.arange(count, dtype=np.int64) << 5) + (a & 31))
+        words = pack[np.concatenate(cols)]
+        keep = (words & np.uint64(0xFFFFFFFF)).astype(np.int64) < 2**31
+        rows = np.concatenate(rows)[keep]
+        counts = np.bincount(rows, minlength=n_out)
+        ends = np.cumsum(counts)
+        want_tasks = np.stack([np.arange(n_out), ends - counts, ends], axis=1)
+        got_words, got_tasks = alpha_task_words(off, lengths, pack, n_out)
+        np.testing.assert_array_equal(got_words, words[keep])
+        np.testing.assert_array_equal(got_tasks, want_tasks.astype(np.int32))
+    empty_words, empty_tasks = alpha_task_words(off, np.zeros(n, dtype=np.int64), pack, 5)
+    assert len(empty_words) == 0 and empty_tasks.shape == (5, 3)
+
+
+def test_csr_to_sell_values_matches_the_per_entry_formula():
+    from fulqrum.gpu.distributed.arm_pair_tables import csr_to_sell_values
+    from fulqrum.gpu.distributed.tile_tables import SELL_SLICE_ROWS
+
+    rng = np.random.default_rng(5)
+    for n in (1, 31, 32, 33, 200):
+        lengths = rng.integers(0, 7, size=n)
+        ptr = np.r_[0, np.cumsum(lengths)].astype(np.int64)
+        slices = (n + SELL_SLICE_ROWS - 1) // SELL_SLICE_ROWS
+        padded = np.zeros(slices * SELL_SLICE_ROWS, dtype=np.int64)
+        padded[:n] = lengths
+        widths = padded.reshape(slices, SELL_SLICE_ROWS).max(axis=1)
+        off = np.r_[0, np.cumsum(widths * SELL_SLICE_ROWS)].astype(np.int64)
+        values = rng.normal(size=int(ptr[-1]))
+        want = np.zeros(int(off[-1]), dtype=np.float64)
+        rows = np.repeat(np.arange(n), lengths)
+        k = np.arange(int(ptr[-1])) - ptr[rows]
+        slot = (
+            off[rows // SELL_SLICE_ROWS]
+            + k * SELL_SLICE_ROWS
+            + rows % SELL_SLICE_ROWS
+        )
+        want[slot] = values
+        got = csr_to_sell_values(values, ptr, off, lengths)
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("n", SIZES)
+def test_parent_plans_match_independent_plans_for_each_kind(n):
+    from fulqrum.gpu.distributed.aabb_parents import parent_plans
+
+    rng = random.Random(n + 200)
+    values = clique_strings(rng, n, 6, 9, "union")
+    off, lengths, pack = single_edges(values, n)
+    alpha = wide.pack_values(values, n)
+    kinds = ("union", "intersection")
+    shared = parent_plans(alpha, off, lengths, pack, n, 8, kinds)
+    for kind, got in zip(kinds, shared):
+        want = parent_plan(alpha, off, lengths, pack, n, 8, kind)
+        for key in ("parent_ptr", "members", "residual_off", "residual_lengths"):
+            np.testing.assert_array_equal(got[key], want[key])
+        np.testing.assert_array_equal(got["residual_pack"], want["residual_pack"])
+        assert got["stats"] == want["stats"]
+    only = parent_plans(alpha, off, lengths, pack, n, 8, ("union",))
+    assert len(only) == 1 and only[0]["stats"] == shared[0]["stats"]

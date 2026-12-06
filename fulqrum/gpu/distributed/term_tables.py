@@ -318,20 +318,23 @@ def _build_direct_integral_tables(
     grp2_direct = np.zeros(num_groups, dtype=np.float64)
     grp4_direct = np.zeros(num_groups, dtype=np.float64)
 
-    for g in range(num_groups):
-        sz = int(os_[g])
-        if sz != 4:
-            continue
-        inds = oi[g, :4]
-        n_a = sum(1 for idx in inds if int(idx) < num_alpha)
-        if n_a != 2:
-            continue
-        for ri in range(lo - 1):
-            t0 = int(ladder_ptrs[g * lo + ri])
-            t1 = int(ladder_ptrs[g * lo + ri + 1])
-            if t0 < t1:
-                grp4_direct[g] = float(coeffs_re[t0]) * float(real_phase[t0])
-                break
+    # A group qualifies when it has four indices of which exactly two are alpha.
+    # Its value is the coefficient times the phase of the first non-empty
+    # ladder bin among the first lo - 1 bins.
+    if num_groups and lo > 1:
+        qualifies = (os_[:num_groups] == 4) & (
+            (oi[:num_groups, :4] < num_alpha).sum(axis=1) == 2
+        )
+        groups = np.flatnonzero(qualifies)
+        if groups.size:
+            bins = groups[:, None] * lo + np.arange(lo - 1)[None, :]
+            occupied = ladder_ptrs[bins] < ladder_ptrs[bins + 1]
+            found = occupied.any(axis=1)
+            first = occupied.argmax(axis=1)
+            terms = ladder_ptrs[groups * lo + first][found]
+            grp4_direct[groups[found]] = coeffs_re[terms] * real_phase[terms].astype(
+                np.float64
+            )
 
     return grp2_direct, grp4_direct
 

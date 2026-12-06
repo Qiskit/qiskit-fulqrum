@@ -1,0 +1,79 @@
+diff --git a/src/linalg/cublas_wrapper.c b/src/linalg/cublas_wrapper.c
+index 21a300f..508f0b1 100644
+--- a/src/linalg/cublas_wrapper.c
++++ b/src/linalg/cublas_wrapper.c
+@@ -995,6 +995,62 @@ int Num_scal_Sprimme(PRIMME_INT n, HSCALAR alpha, SCALAR *x, PRIMME_INT incx,
+ #endif
+ }
+ 
++#if defined(PRIMME_WITH_CUBLAS) && defined(USE_DOUBLE_CUBLAS)
++/* Fast host version of LAPACK larnv for idist = 2 (uniform in (-1,1)).
++ * Four streams run in parallel for speed. Invalid seeds fall back to LAPACK.
++ * Output and final seed are bit-identical to larnv.
++ * iseed holds the 48-bit state as four 12-bit digits, most significant first. */
++static int fq_larnv_uniform(PRIMME_INT *iseed, PRIMME_INT length, double *x) {
++   const uint64_t mask = ((uint64_t)1 << 48) - 1;
++   const uint64_t a = ((uint64_t)494 << 36) | ((uint64_t)322 << 24) |
++                      ((uint64_t)2508 << 12) | (uint64_t)2549;
++   const double scale = 1.0 / 140737488355328.0; /* 2^-47 */
++   uint64_t s, a4, p, b, l0, l1, l2, l3;
++   PRIMME_INT i, n4, m;
++   int k;
++
++   for (k = 0; k < 4; k++)
++      if (iseed[k] < 0 || iseed[k] > 4095) return 0;
++   if ((iseed[3] & 1) == 0) return 0;
++   s = ((uint64_t)iseed[0] << 36) | ((uint64_t)iseed[1] << 24) |
++       ((uint64_t)iseed[2] << 12) | (uint64_t)iseed[3];
++
++   l0 = (s * a) & mask;
++   l1 = (l0 * a) & mask;
++   l2 = (l1 * a) & mask;
++   l3 = (l2 * a) & mask;
++   a4 = (((a * a) & mask) * ((a * a) & mask)) & mask;
++   n4 = length - length % 4;
++   for (i = 0; i < n4; i += 4) {
++      x[i] = (double)l0 * scale - 1.0;
++      x[i + 1] = (double)l1 * scale - 1.0;
++      x[i + 2] = (double)l2 * scale - 1.0;
++      x[i + 3] = (double)l3 * scale - 1.0;
++      l0 = (l0 * a4) & mask;
++      l1 = (l1 * a4) & mask;
++      l2 = (l2 * a4) & mask;
++      l3 = (l3 * a4) & mask;
++   }
++   if (length % 4 > 0) x[n4] = (double)l0 * scale - 1.0;
++   if (length % 4 > 1) x[n4 + 1] = (double)l1 * scale - 1.0;
++   if (length % 4 > 2) x[n4 + 2] = (double)l2 * scale - 1.0;
++
++   /* seed = s*a^length */
++   p = 1;
++   b = a;
++   for (m = length; m > 0; m >>= 1) {
++      if (m & 1) p = (p * b) & mask;
++      b = (b * b) & mask;
++   }
++   s = (s * p) & mask;
++   iseed[0] = (PRIMME_INT)((s >> 36) & 4095);
++   iseed[1] = (PRIMME_INT)((s >> 24) & 4095);
++   iseed[2] = (PRIMME_INT)((s >> 12) & 4095);
++   iseed[3] = (PRIMME_INT)(s & 4095);
++   return 1;
++}
++#endif
++
+ /*******************************************************************************
+  * Subroutine Num_larnv_Sprimme - x(0:n*incy-1:incy) = rand(0:n-1)
+  ******************************************************************************/
+@@ -1016,7 +1072,10 @@ int Num_larnv_Sprimme(int idist, PRIMME_INT *iseed, PRIMME_INT length,
+    CHKERR(Num_malloc_SHprimme(fq_chunk, &x_host, ctx));
+    for (i0 = 0; i0 < length; i0 += fq_chunk) {
+       PRIMME_INT n0 = min(fq_chunk, length - i0);
+-      CHKERR(Num_larnv_SHprimme(idist, iseed, n0, x_host, ctx));
++#  ifdef USE_DOUBLE_CUBLAS
++      if (idist != 2 || !fq_larnv_uniform(iseed, n0, x_host))
++#  endif
++         CHKERR(Num_larnv_SHprimme(idist, iseed, n0, x_host, ctx));
+       CHKERR(Num_set_matrix_Sprimme(x_host, n0, 1, n0, x + i0, n0, ctx));
+    }
+ #else

@@ -23,6 +23,7 @@ def _build_axis_connection_tables(
     src_vals: np.ndarray,
     masks_2: list,
     masks_4: list,
+    threads: int = 1,
 ) -> dict:
 
     n_bra = len(bra_vals)
@@ -36,6 +37,10 @@ def _build_axis_connection_tables(
         else None
     )
     return {
-        "csr2": _build_tile_flip_csr_hybrid(bra_vals, src_vals, masks_2, 2, src_ht),
-        "csr4": _build_tile_flip_csr_hybrid(bra_vals, src_vals, masks_4, 4, src_ht),
+        "csr2": _build_tile_flip_csr_hybrid(
+            bra_vals, src_vals, masks_2, 2, src_ht, threads=threads
+        ),
+        "csr4": _build_tile_flip_csr_hybrid(
+            bra_vals, src_vals, masks_4, 4, src_ht, threads=threads
+        ),
     }

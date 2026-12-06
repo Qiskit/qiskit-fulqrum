@@ -83,9 +83,11 @@ def to_gpu_arrays(FulqrumSpMV spmv, bint skip_diag=False):
     if max_offdiag > 255:
         raise ValueError("GPU group lengths must fit in uint8")
     count_dtype = np.uint8 if max(max_inds, max_proj) <= 255 else np.uint16
-    if any(length > 255 for length in spmv.group_rowint_length):
+    rowint_length = np.asarray(spmv.group_rowint_length)
+    if rowint_length.size and int(rowint_length.max()) > 255:
         raise ValueError("GPU row integer lengths must fit in uint8")
-    if any(pointer > np.iinfo(np.uint32).max for pointer in spmv.group_ladder_ptrs):
+    ladder_ptrs = np.asarray(spmv.group_ladder_ptrs)
+    if ladder_ptrs.size and int(ladder_ptrs.max()) > int(np.iinfo(np.uint32).max):
         raise ValueError("GPU ladder pointers must fit in uint32")
 
     max_inds = max(max_inds,    1)
