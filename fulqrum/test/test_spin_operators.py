@@ -184,6 +184,54 @@ def test_linear_operator_and_csr_forms_match_the_operator_form(target_s, nelec):
     np.testing.assert_allclose(csr.toarray(), expected, rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("target_s", [0.0, 1.0])
+def test_penalty_forms_in_a_truncated_subspace(target_s):
+    """In a truncated subspace the linear penalties agree; the quadratic ones do not.
+
+    The LinearOperator and CSR forms square the projected S^2, as PySCF does, and
+    spin_penalty_expectations gives <H> of their eigenvectors exactly. The operator
+    form squares S^2 before the projection.
+    """
+    h1, h2 = chain(4)
+    h_op = integrals_to_fq_fermionic_op(h1, h2)
+    nelec = (2, 2)
+    subspace = fq.Subspace([["0011", "0101", "1001"], ["0011", "0110", "1010", "1100"]])
+    h_sub = fq.SubspaceHamiltonian(qubit(h_op, 2), subspace)
+    s2_sub = fq.SubspaceHamiltonian(s_squared_qubit_op(4), subspace)
+    dim = h_sub.shape[0]
+
+    def matrix(operator):
+        return np.array([np.asarray(operator.matvec(e)).ravel() for e in np.eye(dim)]).T
+
+    operator_form = matrix(
+        fq.SubspaceHamiltonian(
+            qubit(
+                make_spin_penalized_fermionic_op(h_op, 4, *nelec, target_s, LAMBDA), 2
+            ),
+            subspace,
+        )
+    )
+    linear = matrix(
+        make_spin_penalized_operator(h_sub, s2_sub, *nelec, target_s, LAMBDA)
+    )
+    csr = make_spin_penalized_csr(
+        h_sub.to_csr_linearoperator(),
+        s2_sub.to_csr_linearoperator(),
+        *nelec,
+        target_s,
+        LAMBDA,
+    )
+    np.testing.assert_allclose(csr.toarray(), linear, rtol=0, atol=1e-12)
+    if use_quadratic_penalty(*nelec, target_s):
+        assert np.abs(operator_form - linear).max() > 1e-3
+    else:
+        np.testing.assert_allclose(operator_form, linear, rtol=0, atol=1e-12)
+
+    w, v = np.linalg.eigh(linear)
+    out = spin_penalty_expectations(w[0], v[:, 0], subspace, *nelec, target_s, LAMBDA)
+    assert abs(out["energy"] - v[:, 0] @ matrix(h_sub) @ v[:, 0]) < 1e-10
+
+
 def test_split_alpha_beta_keeps_first_appearance_order():
     alpha, beta = split_alpha_beta(["01100011", "10100101", "01100011"])
     assert list(alpha) == ["0011", "0101"]

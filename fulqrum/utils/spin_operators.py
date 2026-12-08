@@ -30,6 +30,14 @@ eigensolving in Fulqrum:
 * `make_spin_penalized_csr` returns an explicit ``scipy.sparse`` CSR matrix;
   in the quadratic case it squares the `S^2` matrix.
 
+In a subspace closed under `S^2`, such as a full electron sector, these and
+`make_spin_penalized_fermionic_op` give the same operator. In a truncated
+subspace the quadratic penalties differ: `make_spin_penalized_fermionic_op`
+squares `S^2` before the projection, so it also penalizes the part of `S^2`
+that leaves the subspace, while the ``LinearOperator`` and CSR forms square
+the projected `S^2`, as PySCF's ``fix_spin_`` does for a selected CI. The
+linear penalties agree in any subspace.
+
 ``target_s=None`` (the default) targets the lowest spin of the electron
 sector, ``|num_a - num_b| / 2``. `spin_penalty_expectations` gives `<S^2>`
 and `<H>` of a penalized eigenvector.
@@ -91,6 +99,9 @@ def make_spin_penalized_fermionic_op(
     lam=0.2,
 ):
     """Build a spin-penalized Hamiltonian as a single `FermionicOperator`.
+
+    In a truncated subspace, its quadratic penalty is not the one of
+    `make_spin_penalized_operator` and PySCF; see the module notes.
 
     Parameters:
         hamiltonian (FermionicOperator): Hamiltonian.
@@ -260,8 +271,14 @@ def spin_penalty_expectations(
     r"""`<S^2>` and `<H>` of an eigenvector of a spin-penalized Hamiltonian.
 
     The eigenvalue of ``H + lam * P`` (``P`` the linear or quadratic penalty, as
-    in `make_spin_penalized_fermionic_op`) is not the energy; this returns
+    in `make_spin_penalized_operator`) is not the energy; this returns
     `<S^2>` and `<H> = eigenvalue - lam * <P>` of the eigenvector.
+
+    ``P`` is computed with the projected `S^2`. So `<H>` is exact for the
+    linear penalty, and for the quadratic penalty of `make_spin_penalized_operator`
+    and `make_spin_penalized_csr`. With the quadratic penalty of
+    `make_spin_penalized_fermionic_op`, it is exact only in a subspace closed
+    under `S^2`, such as a full electron sector.
 
     Parameters:
         eigenvalue (float): Eigenvalue of the penalized operator for ``vector``.
