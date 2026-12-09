@@ -18,6 +18,6 @@ cdef extern from "./src/integrals.hpp":
     void pyscf_integrals_to_fermionic[T](T * one_body_integrals,
                                                          T * two_body_integrals,
                                                          unsigned int ob_arr_len, unsigned int tb_arr_len,
-                                                         FermionicOperator_t& fop,
+                                                         FermionicOperator_t& op,
                                                          complex constant, double EQ_TOLERANCE,
                                                          ) except + nogil

@@ -35,7 +35,7 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                                          T* __restrict ftbi,
                                          unsigned int ob_arr_len,
                                          unsigned int tb_arr_len,
-                                         FermionicOperator& fop,
+                                         FermionicOperator& op,
                                          std::complex<double> constant = 0,
                                          double EQ_TOLERANCE = 1e-12
                                          )
@@ -62,7 +62,7 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
 
     if(std::abs(constant) > EQ_TOLERANCE)
     {
-        fop.terms.emplace_back(constant);
+        op.terms.emplace_back(constant);
     }
     std::vector<std::vector<FermionicTerm>> temp_terms;
     temp_terms.resize(half_num_qubits);
@@ -202,10 +202,10 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
     } // end p-loop
     for(auto& item : temp_terms)
     {
-        fop.terms.insert(fop.terms.end(),
+        op.terms.insert(op.terms.end(),
                           std::make_move_iterator(item.begin()),
                           std::make_move_iterator(item.end()));
     }
-    fop.terms.shrink_to_fit();
-    fop.unique_terms = 1; // all the terms are unique by construction
+    op.terms.shrink_to_fit();
+    op.unique_terms = 1; // all the terms are unique by construction
 }
