@@ -15,7 +15,9 @@ include "../core/includes/base_header.pxi"
 
 cdef extern from "./src/integrals.hpp":
     
-    FermionicOperator_t& pyscf_integrals_to_fermionic[T](T * one_body_integrals,
+    void pyscf_integrals_to_fermionic[T](T * one_body_integrals,
                                                          T * two_body_integrals,
                                                          unsigned int ob_arr_len, unsigned int tb_arr_len,
-                                                         complex constant, double EQ_TOLERANCE) except + nogil
+                                                         FermionicOperator_t& fop,
+                                                         complex constant, double EQ_TOLERANCE,
+                                                         ) except + nogil

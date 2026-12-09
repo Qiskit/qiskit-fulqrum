@@ -31,12 +31,14 @@ inline std::size_t _flat_index4d(width_t i, width_t j, width_t k, width_t l, wid
 }
 
 template <typename T>
-inline FermionicOperator& pyscf_integrals_to_fermionic(T* __restrict fobi,
-                                                       T* __restrict ftbi,
-                                                       unsigned int ob_arr_len,
-                                                       unsigned int tb_arr_len,
-                                                       std::complex<double> constant = 0,
-                                                       double EQ_TOLERANCE = 1e-12)
+inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
+                                         T* __restrict ftbi,
+                                         unsigned int ob_arr_len,
+                                         unsigned int tb_arr_len,
+                                         FermionicOperator& fop,
+                                         std::complex<double> constant = 0,
+                                         double EQ_TOLERANCE = 1e-12
+                                         )
 {
     width_t half_num_qubits = std::sqrt(ob_arr_len);
     width_t num_qubits = 2 * half_num_qubits;
@@ -58,10 +60,9 @@ inline FermionicOperator& pyscf_integrals_to_fermionic(T* __restrict fobi,
         qubit_mapping[kk] = ((!(kk % 2)) * kk / 2) + ((kk % 2) * (kk / 2 + half_num_qubits));
     }
 
-    FermionicOperator* fop = new FermionicOperator(num_qubits);
     if(std::abs(constant) > EQ_TOLERANCE)
     {
-        fop->terms.emplace_back(constant);
+        fop.terms.emplace_back(constant);
     }
     std::vector<std::vector<FermionicTerm>> temp_terms;
     temp_terms.resize(half_num_qubits);
@@ -201,11 +202,10 @@ inline FermionicOperator& pyscf_integrals_to_fermionic(T* __restrict fobi,
     } // end p-loop
     for(auto& item : temp_terms)
     {
-        fop->terms.insert(fop->terms.end(),
+        fop.terms.insert(fop.terms.end(),
                           std::make_move_iterator(item.begin()),
                           std::make_move_iterator(item.end()));
     }
-    fop->terms.shrink_to_fit();
-    fop->unique_terms = 1; // all the terms are unique by construction
-    return *fop;
+    fop.terms.shrink_to_fit();
+    fop.unique_terms = 1; // all the terms are unique by construction
 }
