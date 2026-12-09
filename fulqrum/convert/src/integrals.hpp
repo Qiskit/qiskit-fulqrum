@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <type_traits>
 
 #include "../../core/src/fermi_oper.hpp"
 
@@ -30,12 +31,12 @@ inline std::size_t _flat_index4d(width_t i, width_t j, width_t k, width_t l, wid
     return i + j * dim + k * dim * dim + l * dim * dim * dim;
 }
 
-template <typename T>
+template <typename T, typename U>
 inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                                          T* __restrict ftbi,
                                          unsigned int ob_arr_len,
                                          unsigned int tb_arr_len,
-                                         FermionicOperator& op,
+                                         U& op,
                                          std::complex<double> constant = 0,
                                          double EQ_TOLERANCE = 1e-12
                                          )
@@ -64,8 +65,9 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
     {
         op.terms.emplace_back(constant);
     }
-    std::vector<std::vector<FermionicTerm>> temp_terms;
-    temp_terms.resize(half_num_qubits);
+    // Term type is taken from the operator type U
+    using term_t = typename decltype(U::terms)::value_type;
+    std::vector<std::vector<term_t>> temp_terms(half_num_qubits);
 
 #pragma omp parallel for schedule(dynamic) if(half_num_qubits > 8)
     for(p = 0; p < half_num_qubits; p++)

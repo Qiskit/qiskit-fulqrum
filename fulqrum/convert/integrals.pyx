@@ -15,7 +15,7 @@
 from pathlib import Path
 import time
 import numpy as np
-from ..core.fermi_operator cimport FermionicOperator
+from ..core.fermi_operator cimport FermionicOperator, FermionicOperator_t
 
 import logging
 logger = logging.getLogger(__name__)
@@ -47,12 +47,12 @@ def integrals_to_fq_fermionic_op(double_or_complex[:,::1] one_body_integrals, do
     cdef FermionicOperator fop = FermionicOperator(num_qubits)
     
     if double_or_complex is double:
-        pyscf_integrals_to_fermionic[double](&flat_one_body_integrals[0], &flat_two_body_integrals[0],
+        pyscf_integrals_to_fermionic[double, FermionicOperator_t](&flat_one_body_integrals[0], &flat_two_body_integrals[0],
                                             flat_one_body_integrals.shape[0], flat_two_body_integrals.shape[0],
                                             fop.oper, 
                                             constant, EQ_TOLERANCE)
     else:
-        pyscf_integrals_to_fermionic[complex](&flat_one_body_integrals[0], &flat_two_body_integrals[0],
+        pyscf_integrals_to_fermionic[complex, FermionicOperator_t](&flat_one_body_integrals[0], &flat_two_body_integrals[0],
                                             flat_one_body_integrals.shape[0], flat_two_body_integrals.shape[0],
                                             fop.oper, 
                                             constant, EQ_TOLERANCE)
