@@ -28,6 +28,13 @@ def single_word_strings(array, kernel: str) -> int:
     return address(array)
 
 
+def word_strings(array, words: int, kernel: str) -> int:
+
+    if array is not None and (1 if array.ndim == 1 else int(array.shape[1])) != words:
+        raise ValueError(f"the {kernel} kernel was set up for {words}-word strings")
+    return address(array)
+
+
 def offsets(array) -> int:
 
     if array is None:
@@ -133,6 +140,7 @@ class SourceLaunch:
     arm_events: object = None
     bbbb_class: object = None
     aaaa_class: object = None
+    spin_flip: object = None
 
 
 def _check(launch_call, arm: str, launch=None) -> None:
@@ -752,6 +760,36 @@ def launch_steady_arms(launch: SourceLaunch) -> None:
     _beta_doubles(kernel_launch, launch)
     _beta_singles(kernel_launch, launch)
     _cross(kernel_launch, launch)
+
+
+def launch_spin_flip(launch: SourceLaunch) -> None:
+    """Add this source's opposite-direction corrections (``spin_flip.py``), if the operator has any."""
+    flip = launch.spin_flip
+    if flip is None:
+        return
+    from . import kernel_launch  # noqa: PLC0415
+
+    _check(
+        lambda: kernel_launch.launch_spin_flip(
+            launch.geometry,
+            launch.src_in,
+            launch.out,
+            launch.alpha_slot,
+            launch.beta_slot,
+            word_strings(launch.alpha_strings, flip.key_words, "spin-flip"),
+            word_strings(launch.beta_strings, flip.key_words, "spin-flip"),
+            address(flip.alpha_moves),
+            address(flip.beta_moves),
+            address(flip.corrections),
+            flip.num_orbitals,
+            flip.alpha_electrons,
+            flip.beta_electrons,
+            flip.key_words,
+            launch.stream,
+        ),
+        "spin flip",
+        launch,
+    )
 
 
 def launch_cross(launch: SourceLaunch) -> None:
