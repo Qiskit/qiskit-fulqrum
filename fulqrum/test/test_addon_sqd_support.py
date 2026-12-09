@@ -12,9 +12,12 @@
 
 """Tests for the SQD addon support module."""
 
+import inspect
+
 import numpy as np
 import pyscf
 import pyscf.ao2mo
+import pyscf.fci
 import pyscf.mcscf
 import pytest
 import scipy.sparse.linalg
@@ -287,7 +290,190 @@ def test_primme_needs_no_adapter(h4):
     )
 
 
-def test_drives_the_addon_configuration_recovery_loop():
+def fix_spin_reference(strings, hcore, eri, norb, nelec, shift, spin_sq):
+    """The lowest state of PySCF's ``fix_spin_`` operator on a subspace.
+
+    This is the operator the addon's ``solve_sci`` uses for ``spin_sq``, with the
+    shift explicit. Every root is computed, because in a truncated subspace an
+    iterative solve from PySCF's default guess can stop at another root. Returns the
+    energy from the density matrices, as the addon computes it, the amplitudes and
+    ``<S^2>``.
+    """
+    myci = pyscf.fci.addons.fix_spin_(
+        pyscf.fci.selected_ci.SelectedCI(), shift=shift, ss=spin_sq
+    )
+    myci.conv_tol = 1e-12
+    energies, vectors = pyscf.fci.selected_ci.kernel_fixed_space(
+        myci,
+        hcore,
+        eri,
+        norb,
+        nelec,
+        ci_strs=strings,
+        nroots=len(strings[0]) * len(strings[1]),
+    )
+    vector = vectors[int(np.argmin(energies))]
+    dm1 = myci.make_rdm1(vector, norb, nelec)
+    dm2 = myci.make_rdm2(vector, norb, nelec)
+    energy = np.einsum("pr,pr->", dm1, hcore) + 0.5 * np.einsum("prqs,prqs->", dm2, eri)
+    return energy, np.asarray(vector), myci.spin_square(vector, norb, nelec)[0]
+
+
+# Truncated subspaces: (strings, nelec, target_s).
+SPIN_CASES = [
+    pytest.param((STRINGS_A, STRINGS_B), (2, 2), None, id="singlet"),
+    pytest.param((STRINGS_A, STRINGS_B), (2, 2), 1.0, id="triplet_at_sz_0"),
+    pytest.param(
+        (np.array([0b0111, 0b1011, 0b1101]), np.array([0b0001, 0b0010, 0b1000])),
+        (3, 1),
+        None,
+        id="triplet_at_sz_1",
+    ),
+]
+
+
+@pytest.mark.parametrize("shift", [0.1, 0.5])
+@pytest.mark.parametrize("strings,nelec,target_s", SPIN_CASES)
+def test_spin_penalty_matches_pyscf_fix_spin(h4, strings, nelec, target_s, shift):
+    """The state and energy agree with PySCF's ``fix_spin_``, as the addon applies it.
+
+    ``triplet_at_sz_0`` uses the quadratic penalty, whose square in a truncated
+    subspace is of the projected ``S^2``, as in PySCF.
+    """
+    hcore, eri, norb, _ = h4
+    spin = 0.5 * abs(nelec[0] - nelec[1]) if target_s is None else target_s
+    energy, vector, s_squared = fix_spin_reference(
+        strings, hcore, eri, norb, nelec, shift, spin * (spin + 1)
+    )
+
+    solver = sci_solver_from_integrals(
+        hcore, eri, spin_penalty=shift, target_s=target_s, tol=1e-12
+    )
+    (result,) = solver([strings], hcore, eri, norb, nelec)
+
+    assert result.energy == pytest.approx(energy, abs=1e-9)
+    np.testing.assert_allclose(
+        np.abs(result.sci_state.amplitudes), np.abs(vector), atol=1e-6
+    )
+    assert result.sci_state.spin_square() == pytest.approx(s_squared, abs=1e-8)
+
+
+def test_spin_penalty_matches_the_addon_default_solver(h4):
+    """With PySCF's default shift, the energy is that of the addon's ``spin_sq``.
+
+    The subspace is truncated and the state is not an exact singlet, so the
+    penalized eigenvalue differs from ``<H>``: the check would fail if the
+    eigenvalue were reported as the energy.
+    """
+    from qiskit_addon_sqd.fermion import solve_sci
+
+    hcore, eri, norb, nelec = h4
+    shift = inspect.signature(pyscf.fci.addons.fix_spin_).parameters["shift"].default
+    expected = solve_sci(
+        (STRINGS_A, STRINGS_B), hcore, eri, norb=norb, nelec=nelec, spin_sq=0.0
+    )
+    assert expected.sci_state.spin_square() > 1e-3
+
+    solver = sci_solver_from_integrals(hcore, eri, spin_penalty=shift, tol=1e-12)
+    (result,) = solver([(STRINGS_A, STRINGS_B)], hcore, eri, norb, nelec)
+
+    assert result.energy == pytest.approx(expected.energy, abs=1e-8)
+    assert result.sci_state.spin_square() == pytest.approx(
+        expected.sci_state.spin_square(), abs=1e-6
+    )
+
+
+def chain_integrals(n_atoms):
+    """One- and two-body integrals of a stretched hydrogen chain, in RHF orbitals."""
+    mol = pyscf.gto.Mole()
+    mol.build(
+        atom=[["H", (0.9 * k, 0, 0)] for k in range(n_atoms)],
+        basis="sto-6g",
+        verbose=0,
+    )
+    norb = mol.nao_nr()
+    cas = pyscf.mcscf.CASCI(pyscf.scf.RHF(mol).run(), norb, mol.nelectron)
+    mo = cas.sort_mo(range(norb), base=0)
+    hcore, _ = cas.get_h1cas(mo)
+    return hcore, pyscf.ao2mo.restore(1, cas.get_h2cas(mo), norb), norb
+
+
+@pytest.mark.parametrize("n_atoms,nelec,target_s", [(4, (2, 2), 1.0), (6, (4, 2), 2.0)])
+def test_spin_penalty_selects_the_target_spin(n_atoms, nelec, target_s):
+    """In a full sector, a target above the lowest spin gives that spin's lowest state.
+
+    The reference is the lowest energy of the sector with S_z = target_s, whose
+    lowest spin is the target. In the H6 case, a solver started from a single
+    determinant keeps that determinant's spatial symmetry and misses the state.
+    """
+    hcore, eri, norb = chain_integrals(n_atoms)
+    half = sum(nelec) // 2
+    high = (int(half + target_s), int(half - target_s))
+
+    def full(electrons):
+        return [
+            tuple(
+                np.array(pyscf.fci.cistring.make_strings(range(norb), k))
+                for k in electrons
+            )
+        ]
+
+    (reference,) = sci_solver_from_integrals(hcore, eri, tol=1e-12)(
+        full(high), hcore, eri, norb, high
+    )
+    (unpenalized,) = sci_solver_from_integrals(hcore, eri, tol=1e-12)(
+        full(nelec), hcore, eri, norb, nelec
+    )
+    assert reference.energy > unpenalized.energy + 1e-3
+
+    solver = sci_solver_from_integrals(
+        hcore, eri, spin_penalty=0.5, target_s=target_s, tol=1e-12
+    )
+    (result,) = solver(full(nelec), hcore, eri, norb, nelec)
+
+    assert result.energy == pytest.approx(reference.energy, abs=1e-9)
+    assert result.sci_state.spin_square() == pytest.approx(
+        target_s * (target_s + 1), abs=1e-8
+    )
+
+
+def test_spin_penalty_matrix_free_agrees_with_the_sparse_matrix(h4):
+    """The penalty gives the same state whether or not the matrices are built."""
+    hcore, eri, norb, nelec = h4
+    args = ([(STRINGS_A, STRINGS_B)], hcore, eri, norb, nelec)
+    for target_s in (None, 1.0):
+        (sparse,) = sci_solver_from_integrals(
+            hcore, eri, spin_penalty=0.5, target_s=target_s, tol=1e-12
+        )(*args)
+        (free,) = sci_solver_from_integrals(
+            hcore,
+            eri,
+            spin_penalty=0.5,
+            target_s=target_s,
+            matrix_free=True,
+            tol=1e-12,
+        )(*args)
+
+        assert free.energy == pytest.approx(sparse.energy, abs=1e-10)
+        np.testing.assert_allclose(
+            np.abs(free.sci_state.amplitudes),
+            np.abs(sparse.sci_state.amplitudes),
+            atol=1e-8,
+        )
+
+
+def test_spin_penalty_arguments_are_checked(h4):
+    """A target without a weight, or a weight that is not positive, raises."""
+    hcore, eri, _, _ = h4
+    with pytest.raises(ValueError, match="needs spin_penalty"):
+        sci_solver_from_integrals(hcore, eri, target_s=1.0)
+    for weight in (0.0, -0.1):
+        with pytest.raises(ValueError, match="must be positive"):
+            sci_solver_from_integrals(hcore, eri, spin_penalty=weight)
+
+
+@pytest.mark.parametrize("spin_penalty", [None, 0.1])
+def test_drives_the_addon_configuration_recovery_loop(spin_penalty):
     """The solver works as the sci_solver argument of the addon's loop."""
     from qiskit_addon_sqd.counts import generate_bit_array_uniform
     from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
@@ -322,7 +508,9 @@ def test_drives_the_addon_configuration_recovery_loop():
         nelec=nelec,
         num_batches=3,
         max_iterations=3,
-        sci_solver=sci_solver_from_integrals(hcore, eri, tol=1e-12),
+        sci_solver=sci_solver_from_integrals(
+            hcore, eri, spin_penalty=spin_penalty, tol=1e-12
+        ),
         symmetrize_spin=True,
         max_dim=50,
         seed=rng,
