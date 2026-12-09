@@ -26,6 +26,7 @@ usable without it. To install the two together, use the addon's own extra::
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,11 @@ import scipy.sparse.linalg
 
 import fulqrum as fq
 from fulqrum.convert.integrals import integrals_to_fq_fermionic_op
+from fulqrum.utils.spin_operators import (
+    make_spin_penalized_operator,
+    s_squared_qubit_op,
+    use_quadratic_penalty,
+)
 
 __all__ = [
     "sci_solver_from_integrals",
@@ -42,6 +48,9 @@ __all__ = [
 def sci_solver_from_integrals(
     one_body_integrals: np.ndarray,
     two_body_integrals: np.ndarray,
+    *,
+    spin_penalty: float | None = None,
+    target_s: float | None = None,
     **kwargs: Any,
 ) -> Callable[..., list]:
     """Build an SQD addon ``sci_solver`` that diagonalizes with Fulqrum.
@@ -60,20 +69,53 @@ def sci_solver_from_integrals(
     here, rather than on every diagonalization. The integrals that the addon passes to
     the solver on each call are therefore ignored.
 
+    To target a spin, pass ``spin_penalty``. This is the counterpart of the
+    ``spin_sq`` argument of the addon's default solver::
+
+        solver = sci_solver_from_integrals(hcore, eri, spin_penalty=0.1)
+
     Args:
         one_body_integrals: The one-body integrals, as given to the SQD addon.
         two_body_integrals: The two-body integrals, as given to the SQD addon.
+        spin_penalty: The weight ``lam`` of a spin penalty, or ``None`` (the default)
+            for none. With a weight, each subspace is diagonalized with
+            ``H + lam * (S^2 - s(s+1))``, or with ``H + lam * (S^2 - s(s+1))^2`` when
+            ``s`` is above the lowest spin of the electron sector, where ``S^2`` is
+            projected onto the subspace. This is the penalty of PySCF's
+            ``fci.addons.fix_spin_``, which the addon's default solver applies for
+            ``spin_sq``, with ``spin_penalty`` as its ``shift``. In a truncated
+            subspace the weight can change which state is found, so it is set here
+            rather than left to a default. The reported energy is ``<H>`` of the
+            state, not the penalized eigenvalue.
+        target_s: The target spin ``s`` of ``spin_penalty``. ``None`` (the default)
+            targets the lowest spin of the electron sector, ``|N_alpha - N_beta| / 2``.
+            The addon's ``spin_sq`` is ``s(s+1)``.
         **kwargs: Forwarded to :func:`_sci_solver_from_qubit_operator`.
 
     Returns:
         A function suitable for the SQD addon's ``sci_solver`` argument.
+
+    Raises:
+        ValueError: ``target_s`` is given without ``spin_penalty``, or
+            ``spin_penalty`` is not positive.
     """
+    if spin_penalty is None:
+        if target_s is not None:
+            raise ValueError(
+                "target_s is the spin that spin_penalty targets, so it needs "
+                "spin_penalty."
+            )
+    elif not spin_penalty > 0:
+        raise ValueError(f"spin_penalty must be positive; got {spin_penalty}.")
     fermionic_op = integrals_to_fq_fermionic_op(
         one_body_integrals=one_body_integrals,
         two_body_integrals=two_body_integrals,
     )
     solver = _sci_solver_from_qubit_operator(
-        fermionic_op.extended_jw_transformation(), **kwargs
+        fermionic_op.extended_jw_transformation(),
+        spin_penalty=spin_penalty,
+        target_s=target_s,
+        **kwargs,
     )
     expected = (
         _fingerprint(one_body_integrals),
@@ -95,6 +137,8 @@ def _sci_solver_from_qubit_operator(
     *,
     eigensolver: Callable[..., tuple[np.ndarray, np.ndarray]] | None = None,
     matrix_free: bool = False,
+    spin_penalty: float | None = None,
+    target_s: float | None = None,
     **eigensolver_kwargs: Any,
 ) -> Callable[..., list]:
     """Build an SQD addon ``sci_solver`` from a Fulqrum qubit operator.
@@ -130,6 +174,10 @@ def _sci_solver_from_qubit_operator(
             the default, but it costs memory proportional to the number of nonzeros.
             Set this to ``True`` for a subspace whose sparse matrix does not fit in
             memory.
+        spin_penalty: The weight of a spin penalty; see
+            :func:`sci_solver_from_integrals`.
+        target_s: The target spin of ``spin_penalty``; see
+            :func:`sci_solver_from_integrals`.
         **eigensolver_kwargs: Additional keyword arguments for ``eigensolver``, for
             example ``tol``.
 
@@ -145,6 +193,16 @@ def _sci_solver_from_qubit_operator(
     # grouping the operator's terms is independent of the subspace and is the
     # expensive part of constructing it.
     subspace_hamiltonian = fq.SubspaceHamiltonian(operator)
+    penalty = None
+    if spin_penalty is not None:
+        # S^2 is applied beside H rather than added to it, so that the quadratic
+        # penalty squares the projected S^2, as PySCF does. Squaring S^2 before the
+        # projection would also penalize the part of S^2 that leaves the subspace.
+        penalty = _SpinPenalty(
+            s_squared=fq.SubspaceHamiltonian(s_squared_qubit_op(operator.width // 2)),
+            weight=float(spin_penalty),
+            target_s=target_s,
+        )
 
     def solve_sci_batch(
         ci_strings: Sequence[tuple[np.ndarray, np.ndarray]],
@@ -163,11 +221,42 @@ def _sci_solver_from_qubit_operator(
                 eigensolver=eigensolver,
                 matrix_free=matrix_free,
                 eigensolver_kwargs=eigensolver_kwargs,
+                penalty=penalty,
             )
             for strings_a, strings_b in ci_strings
         ]
 
     return solve_sci_batch
+
+
+@dataclass(frozen=True)
+class _SpinPenalty:
+    """A spin penalty: ``S^2`` on the same subspaces as the Hamiltonian, and its settings."""
+
+    s_squared: Any
+    weight: float
+    target_s: float | None
+
+
+def _penalty_on_determinants(penalty: _SpinPenalty, nelec: tuple[int, int]):
+    """The penalty evaluated at ``<d|S^2|d>`` for each determinant ``d``.
+
+    This is the penalty's diagonal for the linear form, and a lower bound of it for
+    the quadratic one; it only chooses the starting determinant.
+    """
+    num_a, num_b = nelec
+    target_s = penalty.target_s
+    if target_s is None:
+        target_s = 0.5 * abs(num_a - num_b)
+    s_squared = penalty.s_squared
+    deviation = (
+        np.real(s_squared.diagonal_vector())
+        + s_squared.const_energy
+        - target_s * (target_s + 1.0)
+    )
+    if use_quadratic_penalty(num_a, num_b, target_s):
+        deviation = deviation**2
+    return penalty.weight * deviation
 
 
 _SINGLE_VECTOR_EIGENSOLVERS = frozenset(
@@ -268,6 +357,7 @@ def _solve_one(
     eigensolver: Callable[..., tuple[np.ndarray, np.ndarray]],
     matrix_free: bool,
     eigensolver_kwargs: dict,
+    penalty: _SpinPenalty | None = None,
 ):
     # Imported here so that the module can be imported without qiskit-addon-sqd
     # installed, which keeps it usable for introspection and documentation builds.
@@ -291,19 +381,53 @@ def _solve_one(
     subspace_hamiltonian.update_subspace(subspace)
 
     if matrix_free:
-        linear_operator = subspace_hamiltonian
+        hamiltonian = subspace_hamiltonian
     else:
-        linear_operator = subspace_hamiltonian.to_csr_linearoperator_fast()
+        hamiltonian = subspace_hamiltonian.to_csr_linearoperator_fast()
+    linear_operator = hamiltonian
+    if penalty is not None:
+        penalty.s_squared.update_subspace(subspace)
+        s_squared = penalty.s_squared
+        if not matrix_free:
+            s_squared = s_squared.to_csr_linearoperator_fast()
+        linear_operator = make_spin_penalized_operator(
+            hamiltonian,
+            s_squared,
+            nelec[0],
+            nelec[1],
+            target_s=penalty.target_s,
+            lam=penalty.weight,
+        )
 
-    # Start the eigensolver from the lowest-energy determinant in the subspace.
+    # Start the eigensolver from the lowest-energy determinant in the subspace. With a
+    # penalty, its value on each determinant is included: a closed-shell determinant
+    # is a pure singlet, so a solver started from it could miss a higher target spin.
     diagonal = subspace_hamiltonian.diagonal_vector()
+    if penalty is not None:
+        diagonal = np.real(diagonal) + _penalty_on_determinants(penalty, nelec)
     v0 = np.zeros((len(subspace), 1), dtype=subspace_hamiltonian.dtype)
     v0[np.argmin(diagonal), 0] = 1.0
+    if penalty is not None:
+        # The target spin state can have another spatial symmetry than the starting
+        # determinant, and a solver started from one determinant keeps its symmetry.
+        # A small fixed perturbation reaches every symmetry, as PySCF's initial guess
+        # does.
+        v0[:, 0] += 1e-4 * np.random.default_rng(0).standard_normal(len(subspace))
 
     eigenvalues, eigenvectors = eigensolver(
         linear_operator, k=1, which="SA", v0=v0, **eigensolver_kwargs
     )
     eigenvector = eigenvectors[:, 0]
+    energy = eigenvalues[0]
+    if penalty is not None:
+        # The eigenvalue includes the penalty, which is not zero when the state is not
+        # an exact spin eigenstate, as in most truncated subspaces. Report <H> of the
+        # state instead, as the addon's default solver does when it imposes a spin.
+        h_eigenvector = np.asarray(hamiltonian.matvec(eigenvector)).ravel()
+        energy = (
+            np.vdot(eigenvector, h_eigenvector).real
+            / np.vdot(eigenvector, eigenvector).real
+        )
 
     occupancies = subspace.get_orbital_occupancies(
         probs=np.abs(eigenvector) ** 2, norb=norb
@@ -323,7 +447,7 @@ def _solve_one(
         nelec=nelec,
     )
     return SCIResult(
-        energy=eigenvalues[0],
+        energy=energy,
         sci_state=sci_state,
         orbital_occupancies=occupancies,
     )
