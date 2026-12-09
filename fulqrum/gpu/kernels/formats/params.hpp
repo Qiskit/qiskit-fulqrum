@@ -287,6 +287,7 @@ struct FqDoublesBuildTables
 /**
  * Opposite-direction corrections of alpha-beta doubles that move one orbital pair in both sectors.
  *
+ * alpha_strings and beta_strings hold key_words 64-bit words per string (1 or 2), lowest orbitals first.
  * alpha_moves[(row * alpha_electrons + k) * (num_orbitals - alpha_electrons) + m] is, for this rank's
  * output alpha string ``row``, its k-th occupied orbital j and m-th empty orbital i:
  * sign * (index of row - j + i, plus 1), or 0 outside the subspace; likewise beta_moves. corrections is
@@ -302,7 +303,7 @@ struct FqSpinFlipTables
     std::int32_t num_orbitals;
     std::int32_t alpha_electrons;
     std::int32_t beta_electrons;
-    std::int32_t reserved;
+    std::int32_t key_words;
 };
 
 enum FqParamStruct : int

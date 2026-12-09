@@ -20,12 +20,16 @@ and j in a \\ b, with source (a - j + i, b - i + j).
 
 Partners come from move tables built for this rank's output strings: for string r, its k-th occupied orbital
 j and m-th empty orbital i, ``sign * (index of r - j + i, plus 1)`` when that string is in the subspace, else
-0, where sign is the parity of the orbitals of r strictly between i and j.
+0, where sign is the parity of the orbitals of r strictly between i and j. Strings have one or two 64-bit
+words (up to 128 orbitals per sector), lowest orbitals first, as in the other GPU tables.
 """
 
 from dataclasses import dataclass
 
 import numpy as np
+
+WORD_BITS = 64
+MAX_WORDS = 2
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,7 @@ class SpinFlip:
     num_orbitals: int
     alpha_electrons: int
     beta_electrons: int
+    key_words: int
 
     @property
     def nbytes(self) -> int:
@@ -47,22 +52,58 @@ class SpinFlip:
         )
 
 
-def move_table(rows, strings, num_orbitals: int) -> np.ndarray:
-    """Signed partner indices for single moves of ``rows`` into ``strings`` (sorted, one word each).
+def _words(strings) -> np.ndarray:
+    """``strings`` as a (N, W) uint64 array; a 1-D array has one word per string."""
+    words = np.ascontiguousarray(strings, dtype=np.uint64)
+    if words.ndim == 1:
+        return words.reshape(-1, 1)
+    if words.ndim != 2 or not 1 <= words.shape[1] <= MAX_WORDS:
+        raise ValueError(
+            f"spin-flip move tables need strings of shape (N,) or (N, W) with W <= {MAX_WORDS}"
+        )
+    return words
 
-    Returns an int32 array of shape (len(rows), electrons, num_orbitals - electrons).
+
+def _keys(words: np.ndarray) -> np.ndarray:
+    """One key per string, ordered as the strings' integer values (highest word first, big-endian)."""
+    if words.shape[1] == 1:
+        return words[:, 0]
+    high_first = np.ascontiguousarray(words[:, ::-1], dtype=">u8")
+    return high_first.view(f"S{8 * words.shape[1]}").reshape(-1)
+
+
+def _occupation(words: np.ndarray, num_orbitals: int) -> np.ndarray:
+    """(N, num_orbitals) bool: whether each string occupies each orbital."""
+    as_bytes = np.ascontiguousarray(words, dtype="<u8").view(np.uint8)
+    bits = np.unpackbits(as_bytes, axis=1, bitorder="little").view(bool)
+    if bits[:, num_orbitals:].any():
+        raise ValueError(f"strings occupy orbitals at or above {num_orbitals}")
+    return bits[:, :num_orbitals]
+
+
+def move_table(rows, strings, num_orbitals: int) -> np.ndarray:
+    """Signed partner indices for single moves of ``rows`` into ``strings``.
+
+    Strings are uint64 arrays of shape (N,) or (N, W), W <= 2, lowest orbitals in word 0; ``strings`` is
+    sorted by value and unique. Returns an int32 array of shape (len(rows), electrons,
+    num_orbitals - electrons).
     """
-    rows = np.ascontiguousarray(rows, dtype=np.uint64)
-    strings = np.ascontiguousarray(strings, dtype=np.uint64)
-    if rows.ndim != 1 or strings.ndim != 1:
-        raise ValueError("spin-flip move tables need single-word strings")
-    if not 0 < num_orbitals <= 64:
-        raise ValueError("spin-flip move tables support 1 to 64 orbitals")
-    if len(strings) and np.any(strings[1:] <= strings[:-1]):
+    rows = _words(rows)
+    strings = _words(strings)
+    words = rows.shape[1]
+    if strings.shape[1] != words:
+        raise ValueError("rows and strings must have the same number of words")
+    if not 0 < num_orbitals <= WORD_BITS * words:
+        raise ValueError(
+            f"spin-flip move tables with {words} word(s) support 1 to {WORD_BITS * words} orbitals"
+        )
+    keys = _keys(strings)
+    if len(keys) and np.any(keys[1:] <= keys[:-1]):
         raise ValueError("strings must be sorted and unique")
     if len(strings) + 1 > np.iinfo(np.int32).max:
         raise ValueError("too many strings for int32 move tables")
-    counts = np.bitwise_count(rows) if len(rows) else np.zeros(1, dtype=np.uint8)
+    occupied = _occupation(rows, num_orbitals)
+    counts = occupied.sum(axis=1) if len(rows) else np.zeros(1, dtype=np.int64)
     electrons = int(counts[0])
     if np.any(counts != electrons):
         raise ValueError("spin-flip move tables need one electron count per sector")
@@ -70,27 +111,29 @@ def move_table(rows, strings, num_orbitals: int) -> np.ndarray:
     table = np.zeros((len(rows), electrons, empty), dtype=np.int32)
     if not len(rows) or not electrons or not empty:
         return table
-    one = np.uint64(1)
+    # occupied orbitals below each orbital; the m-th empty orbital i has i - m of them
+    below = np.cumsum(occupied, axis=1, dtype=np.int32) - occupied
+    by_orbital = np.ascontiguousarray(occupied.T)
+    vacant = ~by_orbital
     for j in range(num_orbitals):
-        bit_j = one << np.uint64(j)
-        below_j = np.uint64((1 << j) - 1)
         for i in range(num_orbitals):
             if i == j:
                 continue
-            bit_i = one << np.uint64(i)
-            sel = np.nonzero((rows & bit_j != 0) & (rows & bit_i == 0))[0]
+            sel = np.nonzero(by_orbital[j] & vacant[i])[0]
             if not len(sel):
                 continue
-            r = rows[sel]
-            k = np.bitwise_count(r & below_j).astype(np.int64)
-            m = np.bitwise_count(~r & np.uint64((1 << i) - 1)).astype(np.int64)
-            target = r ^ bit_j ^ bit_i
-            index = np.searchsorted(strings, target)
-            found = index < len(strings)
-            found[found] = strings[index[found]] == target[found]
+            k = below[sel, j]
+            m = i - below[sel, i]
+            target = rows[sel]
+            target[:, j // WORD_BITS] ^= np.uint64(1 << (j % WORD_BITS))
+            target[:, i // WORD_BITS] ^= np.uint64(1 << (i % WORD_BITS))
+            target_keys = _keys(target)
+            index = np.searchsorted(keys, target_keys)
+            found = index < len(keys)
+            found[found] = keys[index[found]] == target_keys[found]
             lo, hi = min(i, j), max(i, j)
-            between = np.uint64(((1 << hi) - 1) & ~((1 << (lo + 1)) - 1))
-            sign = np.where(np.bitwise_count(r & between) & 1, -1, 1).astype(np.int64)
+            between = below[sel, hi] - below[sel, lo] - occupied[sel, lo]
+            sign = np.where(between & 1, -1, 1).astype(np.int64)
             value = sign * (index.astype(np.int64) + 1)
             table[sel[found], k[found], m[found]] = value[found].astype(np.int32)
     return table
@@ -127,11 +170,11 @@ def build_spin_flip(
         raise ValueError(
             "direction-dependent alpha-beta groups need the same number of alpha and beta orbitals"
         )
-    alpha_strings = np.asarray(alpha_strings)
-    beta_strings = np.asarray(beta_strings)
-    if alpha_strings.ndim != 1 or beta_strings.ndim != 1:
+    alpha_strings = _words(alpha_strings)
+    beta_strings = _words(beta_strings)
+    if alpha_strings.shape[1] != beta_strings.shape[1]:
         raise ValueError(
-            "direction-dependent alpha-beta groups are supported for at most 64 orbitals per sector"
+            "direction-dependent alpha-beta groups need the same number of words in both sectors"
         )
     alpha = move_table(
         alpha_strings[alpha_rows[0] : alpha_rows[1]], alpha_strings, num_alpha
@@ -142,6 +185,7 @@ def build_spin_flip(
         beta_moves=to_device(beta, np.int32),
         corrections=to_device(correction_table(corrections, num_alpha), np.float64),
         num_orbitals=int(num_alpha),
-        alpha_electrons=int(alpha.shape[1]) if alpha.ndim == 3 else 0,
-        beta_electrons=int(beta.shape[1]) if beta.ndim == 3 else 0,
+        alpha_electrons=int(alpha.shape[1]),
+        beta_electrons=int(beta.shape[1]),
+        key_words=int(alpha_strings.shape[1]),
     )

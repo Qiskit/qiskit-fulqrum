@@ -28,6 +28,13 @@ def single_word_strings(array, kernel: str) -> int:
     return address(array)
 
 
+def word_strings(array, words: int, kernel: str) -> int:
+
+    if array is not None and (1 if array.ndim == 1 else int(array.shape[1])) != words:
+        raise ValueError(f"the {kernel} kernel was set up for {words}-word strings")
+    return address(array)
+
+
 def offsets(array) -> int:
 
     if array is None:
@@ -769,14 +776,15 @@ def launch_spin_flip(launch: SourceLaunch) -> None:
             launch.out,
             launch.alpha_slot,
             launch.beta_slot,
-            single_word_strings(launch.alpha_strings, "spin-flip"),
-            single_word_strings(launch.beta_strings, "spin-flip"),
+            word_strings(launch.alpha_strings, flip.key_words, "spin-flip"),
+            word_strings(launch.beta_strings, flip.key_words, "spin-flip"),
             address(flip.alpha_moves),
             address(flip.beta_moves),
             address(flip.corrections),
             flip.num_orbitals,
             flip.alpha_electrons,
             flip.beta_electrons,
+            flip.key_words,
             launch.stream,
         ),
         "spin flip",

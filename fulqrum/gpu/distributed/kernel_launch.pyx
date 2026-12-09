@@ -216,7 +216,7 @@ cdef extern from "../kernels/formats/params.hpp":
         int32_t num_orbitals
         int32_t alpha_electrons
         int32_t beta_electrons
-        int32_t reserved
+        int32_t key_words
 
     cdef struct FqTermTables:
         const double* term_header
@@ -995,7 +995,7 @@ def build_beta_singles(tuple geometry, tuple terms, tuple tables, uintptr_t stre
 def launch_spin_flip(tuple geometry, uintptr_t src_in, uintptr_t out_local, uintptr_t alpha_slot,
                      uintptr_t beta_slot, uintptr_t alpha_strings, uintptr_t beta_strings,
                      uintptr_t alpha_moves, uintptr_t beta_moves, uintptr_t corrections, int num_orbitals,
-                     int alpha_electrons, int beta_electrons, uintptr_t stream):
+                     int alpha_electrons, int beta_electrons, int key_words, uintptr_t stream):
     """Add the opposite-direction corrections of one source tile (see ``spin_flip.py``)."""
     cdef FqTileGeometry tile = _geometry(geometry)
     cdef FqVectors vectors = _vectors(src_in, out_local, alpha_slot, beta_slot)
@@ -1009,6 +1009,7 @@ def launch_spin_flip(tuple geometry, uintptr_t src_in, uintptr_t out_local, uint
     tables.num_orbitals = num_orbitals
     tables.alpha_electrons = alpha_electrons
     tables.beta_electrons = beta_electrons
+    tables.key_words = key_words
     cdef int status
     with nogil:
         status = fq_launch_spin_flip(&tile, &vectors, &tables, <void*> stream)
