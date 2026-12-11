@@ -94,10 +94,11 @@ def fcidump_to_fq_op(fcidump_path, int optype=0):
         FermionicOperator: If optype = 0, default
         QubitOperator: If optype = 1
     """
-    logger.info("Starting import of FCIDump file")
     import pyscf
+    from pyscf.tools.fcidump import read as read_fcidump
+    logger.info("Starting import of FCIDump file")
     scf_start = time.perf_counter()
-    data = pyscf.tools.fcidump.read(fcidump_path, verbose=False)
+    data = read_fcidump(fcidump_path, verbose=False)
     hcore = data["H1"]
     num_spatial_orbitals = hcore.shape[0]
     eri = pyscf.ao2mo.restore(1, data["H2"], num_spatial_orbitals)
