@@ -105,10 +105,10 @@ def chain_hamiltonian(atoms, spin):
 def fe4s4(tmp_path_factory):
     from pyscf import ao2mo, tools  # noqa: PLC0415
 
-    from fulqrum.convert import fcidump_to_fq_fermionic_op  # noqa: PLC0415
+    from fulqrum.convert import fcidump_to_fq_op  # noqa: PLC0415
 
     path = str(fe4s4_fcidump(tmp_path_factory.mktemp("fe4s4")))
-    op = fcidump_to_fq_fermionic_op(path).extended_jw_transformation()
+    op = fcidump_to_fq_op(path).extended_jw_transformation()
     half = fe4s4_alpha_strings()
     mf = tools.fcidump.to_scf(path)
     h1 = mf.get_hcore()

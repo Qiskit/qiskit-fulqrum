@@ -20,7 +20,7 @@ import pytest
 
 import fulqrum as fq
 from fulqrum.convert.integrals import (
-    fcidump_to_fq_fermionic_op,
+    fcidump_to_fq_op,
     integrals_to_fq_fermionic_op,
 )
 from fulqrum.gpu.full_strs.host import HostOperator
@@ -210,7 +210,7 @@ def fe4s4_operator(tmp_path_factory):
     """The Fe4S4 (36 orbitals, 27 + 27 electrons) qubit operator from the bundled compressed FCIDUMP."""
     path = tmp_path_factory.mktemp("fe4s4") / "fcidump_Fe4S4_MO.txt"
     path.write_bytes(lzma.decompress((FE4S4 / "fcidump_Fe4S4_MO.txt.xz").read_bytes()))
-    return fcidump_to_fq_fermionic_op(str(path)).extended_jw_transformation()
+    return fcidump_to_fq_op(str(path)).extended_jw_transformation()
 
 
 @pytest.mark.parametrize("sample", ["head", "uniform", "random"])

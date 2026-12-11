@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 import fulqrum as fq
-from fulqrum.convert.integrals import fcidump_to_fq_fermionic_op
+from fulqrum.convert.integrals import fcidump_to_fq_op
 from fulqrum.gpu.full_strs.host import KINDS, HostOperator
 from fulqrum.test.conftest import FE4S4_SAMPLES, fe4s4_fcidump
 from fulqrum.test.test_full_strs_coefficients import FE4S4, random_operator
@@ -113,7 +113,7 @@ def test_matvec_is_deterministic():
 @pytest.mark.long
 @pytest.mark.parametrize("sample", FE4S4_SAMPLES)
 def test_matvec_equals_the_cpu_matvec_on_fe4s4(sample, tmp_path):
-    op = fcidump_to_fq_fermionic_op(
+    op = fcidump_to_fq_op(
         str(fe4s4_fcidump(tmp_path))
     ).extended_jw_transformation()
     with lzma.open(FE4S4 / f"fe4s4_1000_{sample}.txt.xz", "rt") as handle:

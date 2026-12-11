@@ -16,9 +16,10 @@
 #include <complex>
 #include <stdexcept>
 #include <string>
-#include <vector>
 #include <type_traits>
+#include <vector>
 
+#include "../../core/src/qubit_term.hpp"
 #include "../../core/src/fermi_oper.hpp"
 
 inline std::size_t _flat_index2d(width_t i, width_t j, width_t dim)
@@ -31,6 +32,32 @@ inline std::size_t _flat_index4d(width_t i, width_t j, width_t k, width_t l, wid
     return i + j * dim + k * dim * dim + l * dim * dim * dim;
 }
 
+template <typename T>
+inline void _set_term(std::vector<T>& terms,
+                      const std::string& vals,
+                      const std::vector<width_t>& inds,
+                      const std::complex<double>& coeff)
+{
+    if constexpr(std::is_same_v<T, FermionicTerm>)
+    {
+        terms.emplace_back(vals, inds, coeff);
+    }
+    else // This is the OperatorTerm path for direct to QubitOperator functionality
+    {
+        FermionicTerm term = FermionicTerm(vals, inds, coeff);
+        term = deflate_term_indices(term);
+        OperatorTerm qubit_term;
+        if(term.coeff != 0.0)
+        {
+        jw_term(term, qubit_term);
+        set_offdiag_weight_phase_struct(qubit_term);
+        set_term_proj_indices(qubit_term);
+        terms.push_back(qubit_term);
+        }
+
+    }
+}
+
 template <typename T, typename U>
 inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                                          T* __restrict ftbi,
@@ -38,8 +65,7 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                                          unsigned int tb_arr_len,
                                          U& op,
                                          std::complex<double> constant = 0,
-                                         double EQ_TOLERANCE = 1e-12
-                                         )
+                                         double EQ_TOLERANCE = 1e-12)
 {
     width_t half_num_qubits = std::sqrt(ob_arr_len);
     width_t num_qubits = 2 * half_num_qubits;
@@ -65,7 +91,7 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
     {
         op.terms.emplace_back(constant);
     }
-    // Term type is taken from the operator type U
+    // Term type from the operator type U
     using term_t = typename decltype(U::terms)::value_type;
     std::vector<std::vector<term_t>> temp_terms(half_num_qubits);
 
@@ -83,13 +109,17 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                 // Populate 1-body coefficients. Require p and q have same spin.
                 ii = 2 * p;
                 jj = 2 * q;
-                temp_terms[p].emplace_back(
-                    ob_str, std::vector<width_t>{qubit_mapping[ii], qubit_mapping[jj]}, valob);
+                _set_term(temp_terms[p],
+                          ob_str,
+                          std::vector<width_t>{qubit_mapping[ii], qubit_mapping[jj]},
+                          valob);
 
                 ii = 2 * p + 1;
                 jj = 2 * q + 1;
-                temp_terms[p].emplace_back(
-                    ob_str, std::vector<width_t>{qubit_mapping[ii], qubit_mapping[jj]}, valob);
+                _set_term(temp_terms[p],
+                          ob_str,
+                          std::vector<width_t>{qubit_mapping[ii], qubit_mapping[jj]},
+                          valob);
             }
             if(q < p)
             {
@@ -152,12 +182,13 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                         jj = 2 * q + 1;
                         kk = 2 * r + 1;
                         ll = 2 * s;
-                        temp_terms[p].emplace_back(tb_str,
-                                                   std::vector<width_t>{qubit_mapping[ii],
-                                                                        qubit_mapping[jj],
-                                                                        qubit_mapping[kk],
-                                                                        qubit_mapping[ll]},
-                                                   val01);
+                        _set_term(temp_terms[p],
+                                  tb_str,
+                                  std::vector<width_t>{qubit_mapping[ii],
+                                                       qubit_mapping[jj],
+                                                       qubit_mapping[kk],
+                                                       qubit_mapping[ll]},
+                                  val01);
                     }
                     if(do1)
                     {
@@ -165,12 +196,13 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                         jj = 2 * q;
                         kk = 2 * r;
                         ll = 2 * s + 1;
-                        temp_terms[p].emplace_back(tb_str,
-                                                   std::vector<width_t>{qubit_mapping[ii],
-                                                                        qubit_mapping[jj],
-                                                                        qubit_mapping[kk],
-                                                                        qubit_mapping[ll]},
-                                                   val01);
+                        _set_term(temp_terms[p],
+                                  tb_str,
+                                  std::vector<width_t>{qubit_mapping[ii],
+                                                       qubit_mapping[jj],
+                                                       qubit_mapping[kk],
+                                                       qubit_mapping[ll]},
+                                  val01);
                     }
                     if(do2)
                     {
@@ -178,12 +210,13 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                         jj = 2 * q;
                         kk = 2 * r;
                         ll = 2 * s;
-                        temp_terms[p].emplace_back(tb_str,
-                                                   std::vector<width_t>{qubit_mapping[ii],
-                                                                        qubit_mapping[jj],
-                                                                        qubit_mapping[kk],
-                                                                        qubit_mapping[ll]},
-                                                   val23);
+                        _set_term(temp_terms[p],
+                                  tb_str,
+                                  std::vector<width_t>{qubit_mapping[ii],
+                                                       qubit_mapping[jj],
+                                                       qubit_mapping[kk],
+                                                       qubit_mapping[ll]},
+                                  val23);
                     }
                     if(do3)
                     {
@@ -191,12 +224,13 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
                         jj = 2 * q + 1;
                         kk = 2 * r + 1;
                         ll = 2 * s + 1;
-                        temp_terms[p].emplace_back(tb_str,
-                                                   std::vector<width_t>{qubit_mapping[ii],
-                                                                        qubit_mapping[jj],
-                                                                        qubit_mapping[kk],
-                                                                        qubit_mapping[ll]},
-                                                   val23);
+                        _set_term(temp_terms[p],
+                                  tb_str,
+                                  std::vector<width_t>{qubit_mapping[ii],
+                                                       qubit_mapping[jj],
+                                                       qubit_mapping[kk],
+                                                       qubit_mapping[ll]},
+                                  val23);
                     }
                 } // end s-loop
             } // end r-loop
@@ -205,9 +239,12 @@ inline void pyscf_integrals_to_fermionic(T* __restrict fobi,
     for(auto& item : temp_terms)
     {
         op.terms.insert(op.terms.end(),
-                          std::make_move_iterator(item.begin()),
-                          std::make_move_iterator(item.end()));
+                        std::make_move_iterator(item.begin()),
+                        std::make_move_iterator(item.end()));
     }
     op.terms.shrink_to_fit();
-    op.unique_terms = 1; // all the terms are unique by construction
+    if constexpr(std::is_same_v<U, FermionicOperator>)
+    {
+        op.unique_terms = 1; // all the fermionic terms are unique by construction
+    }
 }
