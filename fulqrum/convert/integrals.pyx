@@ -76,6 +76,7 @@ def integrals_to_fq_fermionic_op(double_or_complex[:,::1] one_body_integrals, do
                                                 flat_one_body_integrals.shape[0], flat_two_body_integrals.shape[0],
                                                 op.oper, 
                                                 constant, EQ_TOLERANCE)
+        op.set_type(2)
         return op
     else:
         raise FulqrumError("Invalid optype, should be 0 or 1")
