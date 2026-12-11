@@ -95,13 +95,13 @@ def fcidump_to_fq_op(fcidump_path, int optype=0):
         QubitOperator: If optype = 1
     """
     logger.info("Starting import of FCIDump file")
-    from pyscf import ao2mo, tools
+    import pyscf
     scf_start = time.perf_counter()
-    mf_as = tools.fcidump.to_scf(fcidump_path)
-    hcore = mf_as.get_hcore()
+    data = pyscf.tools.fcidump.read(fcidump_path, verbose=False)
+    hcore = data["H1"]
     num_spatial_orbitals = hcore.shape[0]
-    eri = ao2mo.restore(1, mf_as._eri, num_spatial_orbitals)
-    nuclear_repulsion_energy = mf_as.mol.energy_nuc()
+    eri = pyscf.ao2mo.restore(1, data["H2"], num_spatial_orbitals)
+    nuclear_repulsion_energy = data["ECORE"]
     scf_stop = time.perf_counter()
     logger.info("PySCF load time: %s ms", round((scf_stop - scf_start) * 1000, 3))
 
@@ -125,7 +125,7 @@ def fcidump_to_fq_op(fcidump_path, int optype=0):
             constant=nuclear_repulsion_energy,
             optype=1)
         ft = time.perf_counter()
-        logger.info("Integrals to FermionicOperator time: %s ms", round((ft - st) * 1000, 3))
+        logger.info("Integrals to QubitOperator time: %s ms", round((ft - st) * 1000, 3))
         return out
     else:
         raise FulqrumError("Invalid optype")
