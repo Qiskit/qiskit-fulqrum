@@ -31,6 +31,7 @@ from .bitset cimport Bitset
 from .constants cimport width_t
 from .constants import np_width_t
 
+
 from collections.abc import Iterable
 from pathlib import Path
 import time
@@ -975,6 +976,19 @@ cdef class QubitOperator():
         cdef QubitOperator out = QubitOperator(1) #dummy width
         out.oper = out.oper.from_json(str(filename))
         return out
+
+    @classmethod
+    def from_fcidump(self, filename):
+        """Load a QubitOperator from a FCIDump file
+
+        Parameters:
+            filename (str): File to load from
+
+        Returns:
+            QubitOperator
+        """
+        from ..convert import fcidump_to_fq_op
+        return fcidump_to_fq_op(filename, optype=1)
 
     def fast_diag_compatible(self):
         """Is operator compatible with fast diagonal computation
