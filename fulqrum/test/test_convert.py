@@ -10,14 +10,18 @@
 # copyright notice, and modified files need to carry a notice indicating
 # that they have been altered from the originals.
 # pylint: disable=no-name-in-module
+import os
 import pytest
 
 import numpy as np
+import fulqrum as fq
 from fulqrum.convert import (
     openfermion_fermi_op_to_fulqrum,
     openfermion_qubit_op_to_fulqrum,
     integrals_to_fq_fermionic_op,
 )
+
+PATH = os.path.dirname(os.path.abspath(__file__))
 
 
 def test_openfermion_qubit_op_to_fulqrum():
@@ -184,3 +188,22 @@ def test_integrals_to_fq_fermionic_op():
                 assert found
             assert num_touched == fop.size()
             assert fop.size() == fop2.size()
+
+
+def test_fcidump_fermi_qubit_match():
+    """fermi op + JW and qubit op from FCIDump file give same operators"""
+    files = ["h2_sto3g.fcidump", "lih_sto3g.fcidump"]
+    for file in files:
+        fop = fq.FermionicOperator.from_fcidump(PATH + "/data/" + file)
+        op = fop.extended_jw_transformation()
+        op2 = fq.QubitOperator.from_fcidump(PATH + "/data/" + file)
+        assert op2.type == 2
+
+        for term in op:
+            term_ops = term.operators
+            found = False
+            for term2 in op2:
+                if term2.operators == term_ops:
+                    found = True
+                    break
+            assert found
