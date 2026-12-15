@@ -13,7 +13,7 @@
 """Fulqrum helper utilities for input and output"""
 
 import lzma
-import meteorjson
+import meteorjson as orjson
 from pathlib import Path
 
 from ..exceptions import FulqrumError
@@ -35,10 +35,10 @@ def dict_to_json(dict, filename, overwrite=False):
     file_type = filename.split(".")[-1].lower()
     if file_type == "json":
         with open(filename, "wb") as fd:
-            fd.write(meteorjson.dumps(dict))
+            fd.write(orjson.dumps(dict))
     elif file_type == "xz":
         compressor = lzma.LZMACompressor()
-        json_data = meteorjson.dumps(dict)
+        json_data = orjson.dumps(dict)
         lzma_data = compressor.compress(json_data) + compressor.flush()
         with open(filename, "wb") as fd:
             fd.write(lzma_data)
@@ -59,11 +59,11 @@ def json_to_dict(filename):
     file_type = filename.split(".")[-1].lower()
     if file_type == "json":
         with open(filename, "r", encoding="utf-8") as fd:
-            dic = meteorjson.loads(fd.read())
+            dic = orjson.loads(fd.read())
     elif file_type == "xz":
         lzma_file = lzma.open(filename)
         data = lzma_file.readlines()
-        dic = meteorjson.loads(data[0])
+        dic = orjson.loads(data[0])
     else:
         raise FulqrumError("File type must be 'json' or 'xz'")
     return dic
