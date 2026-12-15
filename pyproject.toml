@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE.txt"]
 classifiers = ["Programming Language :: Python :: 3.10", "Programming Language :: Python :: 3.11", "Programming Language :: Python :: 3.12", "Programming Language :: Python :: 3.13", "Programming Language :: Python :: 3.14", "Programming Language :: Python :: 3.15"]
-dependencies = ["numpy>=2.0", "scipy>=1.14.1", "orjson", "pyscf", "psutil"]
+dependencies = ["numpy>=2.0", "scipy>=1.14.1", "meteorjson", "pyscf", "psutil"]
 
 [project.optional-dependencies]
 chemistry = ["pyscf"]
