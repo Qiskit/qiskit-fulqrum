@@ -13,14 +13,14 @@
 """Support for using Fulqrum as a solver for the Qiskit SQD addon.
 
 This module builds the ``sci_solver`` that
-:func:`qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian` expects, so that
+:func:`qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian` expects, so that
 it is straightforward for a user to leverage Fulqrum with the addon's configuration
 recovery loop.
 
-``qiskit-addon-sqd`` is imported lazily in this module, and the rest of Fulqrum is
+``qiskit-sqd`` is imported lazily in this module, and the rest of Fulqrum is
 usable without it. To install the two together, use the addon's own extra::
 
-    pip install "qiskit-addon-sqd[fulqrum]"
+    pip install "qiskit-sqd[fulqrum]"
 """
 
 from __future__ import annotations
@@ -47,8 +47,8 @@ def sci_solver_from_integrals(
     """Build an SQD addon ``sci_solver`` that diagonalizes with Fulqrum.
 
     The returned function matches the ``sci_solver`` interface of
-    `qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian
-    <https://qiskit.github.io/qiskit-addon-sqd/stubs/qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian.html>`__,
+    `qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian
+    <https://qiskit.github.io/qiskit-sqd/apidocs/qiskit_sqd.fermion.html#qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian>`__,
     so it can be passed straight to that function's ``sci_solver`` argument::
 
         solver = sci_solver_from_integrals(hcore, eri)
@@ -269,9 +269,12 @@ def _solve_one(
     matrix_free: bool,
     eigensolver_kwargs: dict,
 ):
-    # Imported here so that the module can be imported without qiskit-addon-sqd
+    # Imported here so that the module can be imported without qiskit-sqd
     # installed, which keeps it usable for introspection and documentation builds.
-    from qiskit_addon_sqd.fermion import SCIResult, SCIState
+    try:
+        from qiskit_sqd.fermion import SCIResult, SCIState
+    except ImportError:  # qiskit-addon-sqd, before the rename to qiskit-sqd
+        from qiskit_addon_sqd.fermion import SCIResult, SCIState
 
     # A Fulqrum Subspace sorts each list of half strings, and the amplitudes are
     # unpacked below on the assumption that the sorted order matches the order of
