@@ -102,7 +102,7 @@ def fcidump_to_fq_op(fcidump_path, int optype=0):
     hcore = data["H1"]
     num_spatial_orbitals = hcore.shape[0]
     eri = pyscf.ao2mo.restore(1, data["H2"], num_spatial_orbitals)
-    nuclear_repulsion_energy = data["ECORE"]
+    nuclear_repulsion_energy = data.get("ECORE", 0.0)
     scf_stop = time.perf_counter()
     logger.info("PySCF load time: %s ms", round((scf_stop - scf_start) * 1000, 3))
 

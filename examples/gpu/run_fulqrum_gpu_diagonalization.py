@@ -104,7 +104,7 @@ def main():
     )
 
     start = time.perf_counter()
-    operator = fcidump_to_fq_fermionic_op(args.fcidump).extended_jw_transformation()
+    operator = fq.QubitOperator.from_fcidump(args.fcidump)
     operator, constant = operator.remove_constant_terms()
     operator.set_type(2)
     hsub = fq.SubspaceHamiltonian(operator, fq.Subspace([alpha, beta]))
