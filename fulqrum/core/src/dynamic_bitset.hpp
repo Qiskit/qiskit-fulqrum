@@ -14,17 +14,8 @@
 #pragma once
 
 /**
- * A dynamically sized bitset that can replace ``boost::dynamic_bitset``.
+ * A custom dynamical bitset that is used to replace ``boost::dynamic_bitset``.
  *
- * The storage layout matches Boost:
- *  - bit ``i`` lives in block ``i / bits_per_block`` at position ``i % bits_per_block``,
- *  - ``m_bits`` is public, so code can read and write whole blocks directly,
- *  - the unused high bits of the last block are always zero.
- *
- * Code that writes to ``m_bits`` directly must keep the last invariant.
- *
- * The string form puts the highest bit first, like Boost: ``DynamicBitset<>("011")`` has
- * bits 0 and 1 set. ``to_string()`` is a free function, found by ADL, as in Boost.
  */
 
 #include <algorithm>
@@ -53,9 +44,6 @@ public:
     static constexpr size_type bits_per_block = sizeof(Block) * CHAR_BIT;
     static constexpr size_type npos = static_cast<size_type>(-1);
 
-    /**
-     * Proxy that stands for one bit of a non-const bitset.
-     */
     class reference
     {
     public:
@@ -117,7 +105,10 @@ public:
     private:
         friend class DynamicBitset;
 
-        reference(DynamicBitset& owner, const size_type pos) : owner_(&owner), pos_(pos) {}
+        reference(DynamicBitset& owner, const size_type pos)
+            : owner_(&owner)
+            , pos_(pos)
+        {}
 
         DynamicBitset* owner_;
         size_type pos_;
@@ -125,7 +116,10 @@ public:
 
     using const_reference = bool;
 
-    // The blocks of the bitset, lowest bits first. Public on purpose, see the file comment.
+    /**
+     * This is the vector that actually stores the bits
+     * Unlike Boost dynamic_bitset, this is a public attribute
+     */
     std::vector<Block> m_bits;
 
     /**
@@ -140,7 +134,8 @@ public:
      * @param value The initial value of the low bits. Higher bits start as zero.
      */
     explicit DynamicBitset(const size_type num_bits, const unsigned long value = 0)
-        : m_bits(blocks_for(num_bits), Block(0)), m_num_bits(num_bits)
+        : m_bits(blocks_for(num_bits), Block(0))
+        , m_num_bits(num_bits)
     {
         constexpr size_type value_bits = sizeof(unsigned long) * CHAR_BIT;
         size_type shift = 0;
@@ -153,14 +148,12 @@ public:
     }
 
     /**
-     * Creates a bitset from a string of '0' and '1', highest bit first.
+     * Creates a bitset from a string of '0' and '1' with the lowest bit to the right.
      *
      * @param text The source string.
      * @param pos The first character to read.
      * @param count The maximum number of characters to read.
      * @param num_bits The number of bits, or npos to use the number of characters read.
-     * @throws std::out_of_range If pos is past the end of the string.
-     * @throws std::invalid_argument If a character is not '0' or '1'.
      */
     explicit DynamicBitset(const std::string& text,
                            const size_type pos = 0,
@@ -193,7 +186,7 @@ public:
     }
 
     /**
-     * Returns the number of blocks that hold the bits.
+     * Number of blocks (integers) that make up the bits
      */
     size_type num_blocks() const noexcept
     {
@@ -201,7 +194,7 @@ public:
     }
 
     /**
-     * Tells whether the bitset has no bits at all. Use none() to test for no set bits.
+     * Tells whether the bitset is empty (no bits) or not.
      */
     bool empty() const noexcept
     {
@@ -212,7 +205,7 @@ public:
      * Changes the number of bits. New bits get the given value.
      *
      * @param num_bits The new number of bits.
-     * @param value The value of new bits.
+     * @param value The value of new bits, default = false.
      */
     void resize(const size_type num_bits, const bool value = false)
     {
@@ -286,7 +279,7 @@ public:
     }
 
     /**
-     * Clears all bits.
+     * Clears all the bits.
      */
     DynamicBitset& reset()
     {
@@ -300,7 +293,7 @@ public:
     }
 
     /**
-     * Flips all bits.
+     * Flips all the bits.
      */
     DynamicBitset& flip()
     {
@@ -347,7 +340,9 @@ public:
         const size_type tail = m_num_bits % bits_per_block;
         return tail == 0 || m_bits.back() == Block((Block(1) << tail) - 1);
     }
-
+    /**
+    * Are any bits set
+    */
     bool any() const
     {
         for(const Block block : m_bits)
@@ -357,15 +352,17 @@ public:
         }
         return false;
     }
-
+    /**
+    * Are none of the bits set
+    */
     bool none() const
     {
         return !any();
     }
 
     /**
-     * Returns the number of set bits.
-     */
+    * Returns the number of set bits.
+    */
     size_type count() const noexcept
     {
         const size_type num = m_bits.size();
@@ -427,9 +424,6 @@ public:
 
     /**
      * Calls a function with the index of every set bit, in increasing order.
-     *
-     * This is 3 to 5 times faster than looping with find_first() and find_next(), because it
-     * drains each block directly. Prefer it when you visit all set bits.
      *
      * @param func A callable that takes the bit index as a size_type.
      */
@@ -516,13 +510,14 @@ public:
             }
             m_bits[block] = value;
         }
-        std::fill(m_bits.begin(), m_bits.begin() + static_cast<std::ptrdiff_t>(word_shift), Block(0));
+        std::fill(
+            m_bits.begin(), m_bits.begin() + static_cast<std::ptrdiff_t>(word_shift), Block(0));
         trim();
         return *this;
     }
 
     /**
-     * Moves every bit to a lower position. Bits shifted out are lost.
+     * Moves every bit to a lower position. Bits shifted too far are gone
      */
     DynamicBitset& operator>>=(const size_type shift)
     {
@@ -617,8 +612,8 @@ public:
             if(m_bits[block] == 0)
                 continue;
             const size_type shift = block * bits_per_block;
-            if(shift >= value_bits ||
-               (value_bits - shift < bits_per_block && (m_bits[block] >> (value_bits - shift)) != 0))
+            if(shift >= value_bits || (value_bits - shift < bits_per_block &&
+                                       (m_bits[block] >> (value_bits - shift)) != 0))
             {
                 throw std::overflow_error("DynamicBitset: value does not fit in unsigned long.");
             }
@@ -750,7 +745,7 @@ template <typename Block>
 constexpr typename DynamicBitset<Block>::size_type DynamicBitset<Block>::npos;
 
 /**
- * Writes the bits to a string, highest bit first. The same call as ``boost::to_string``.
+ * The same as Boosts to_string.
  *
  * @param bits The bitset.
  * @param text The output string. The function replaces its content.

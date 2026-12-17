@@ -21,9 +21,9 @@
 #include "bitset_utils.hpp"
 #include "checked_size.hpp"
 #include "constants.hpp"
+#include "dynamic_bitset.hpp"
 #include "element_evaluator.hpp"
 #include "elements.hpp"
-#include "dynamic_bitset.hpp"
 #include "offdiag_grouping.hpp"
 
 template <typename T, typename U>

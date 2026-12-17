@@ -14,9 +14,9 @@
 #pragma once
 #include "bitset_hashmap.hpp"
 #include "constants.hpp"
+#include "dynamic_bitset.hpp"
 #include "key_position_table.hpp"
 #include "key_words.hpp"
-#include "dynamic_bitset.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>

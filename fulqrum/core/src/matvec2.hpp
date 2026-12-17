@@ -26,10 +26,10 @@
 #include "bitset_hashmap.hpp"
 #include "bitset_utils.hpp"
 #include "constants.hpp"
+#include "dynamic_bitset.hpp"
 #include "element_evaluator.hpp"
 #include "elements.hpp"
 #include "offdiag_grouping.hpp"
-#include "dynamic_bitset.hpp"
 #include "type2_group_table.hpp"
 
 // The group handling mirrors csrlike_builder2. See type2_group_table.hpp for the
@@ -180,8 +180,7 @@ void omp_matvec2(const std::vector<OperatorTerm_t>& terms,
                 {
                     for(std::size_t row_in_block = 0; row_in_block < bn; ++row_in_block)
                     {
-                        const DynamicBitset<std::size_t>& row =
-                            bitsets[r0 + row_in_block].first;
+                        const DynamicBitset<std::size_t>& row = bitsets[r0 + row_in_block].first;
                         const uint8_t* row_set_bits = rsb_buf.data() + row_in_block * rsb_w;
                         type2_prefilter_pairs(table,
                                               row,

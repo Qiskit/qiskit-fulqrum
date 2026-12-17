@@ -288,8 +288,7 @@ range_parity(const DynamicBitset<std::size_t>& row, const width_t lo, const widt
  *
  * @return -1.0 or 1.0.
  */
-inline double jw_4flip_sign(const DynamicBitset<std::size_t>& row,
-                            const width_t* __restrict flips)
+inline double jw_4flip_sign(const DynamicBitset<std::size_t>& row, const width_t* __restrict flips)
 {
     const std::size_t parity =
         range_parity(row, flips[0] + 1, flips[1]) ^ range_parity(row, flips[2] + 1, flips[3]);

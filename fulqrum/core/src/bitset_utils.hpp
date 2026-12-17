@@ -26,9 +26,8 @@
  * @param arr Pointer to array of indices which to flip
  * @param size The size of the array
  */
-inline void flip_bits(DynamicBitset<std::size_t>& bitset,
-                      const width_t* __restrict arr,
-                      const width_t size)
+inline void
+flip_bits(DynamicBitset<std::size_t>& bitset, const width_t* __restrict arr, const width_t size)
 {
     width_t kk;
     width_t pos;
@@ -186,8 +185,7 @@ inline void compute_orbital_occupancies(const bitset_map_namespace::BitsetHashMa
  * into a vector of only 1s and 0s.
  * @param row_set_bits Vector to hold bits of ``row`` bitset.
  */
-inline void bitset_to_bitvec(const DynamicBitset<size_t>& row,
-                             std::vector<uint8_t>& row_set_bits)
+inline void bitset_to_bitvec(const DynamicBitset<size_t>& row, std::vector<uint8_t>& row_set_bits)
 {
     for(size_t block = 0; block < row.num_blocks(); block++)
     {

@@ -22,9 +22,9 @@
 #include "bitset_hashmap.hpp"
 #include "bitset_utils.hpp"
 #include "constants.hpp"
+#include "dynamic_bitset.hpp"
 #include "element_evaluator.hpp"
 #include "elements.hpp"
-#include "dynamic_bitset.hpp"
 #include "offdiag_grouping.hpp"
 
 template <typename T>
@@ -113,8 +113,7 @@ void omp_matvec(const std::vector<OperatorTerm_t>& terms,
                 rsb_buf.assign(bn * rsb_w, 0);
                 for(std::size_t row_in_block = 0; row_in_block < bn; ++row_in_block)
                 {
-                    const DynamicBitset<std::size_t>& row =
-                        bitsets[r0 + row_in_block].first;
+                    const DynamicBitset<std::size_t>& row = bitsets[r0 + row_in_block].first;
                     uint8_t* dst = rsb_buf.data() + row_in_block * rsb_w;
                     for(std::size_t b = 0; b < row.num_blocks(); ++b)
                     {
