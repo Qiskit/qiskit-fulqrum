@@ -13,11 +13,7 @@
  */
 #pragma once
 
-#ifndef BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#    define BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#endif
-
-#include <boost/dynamic_bitset.hpp>
+#include "dynamic_bitset.hpp"
 #include <cassert>
 
 #include "./external/hash_table8.hpp"
@@ -26,7 +22,7 @@
 
 struct BitsetHasherRapid
 {
-    std::size_t operator()(const boost::dynamic_bitset<std::size_t>& bs) const
+    std::size_t operator()(const DynamicBitset<std::size_t>& bs) const
     {
         const std::size_t num_bytes = bs.num_blocks() * sizeof(std::size_t);
 
@@ -36,7 +32,7 @@ struct BitsetHasherRapid
 
 struct BitsetHasherRapidFirstBlock
 {
-    std::size_t operator()(const boost::dynamic_bitset<std::size_t>& bs) const
+    std::size_t operator()(const DynamicBitset<std::size_t>& bs) const
     {
         return rapidhashNano(bs.m_bits.data(), 8);
     }
@@ -44,7 +40,7 @@ struct BitsetHasherRapidFirstBlock
 
 namespace bitset_map_namespace
 {
-using Bitset = boost::dynamic_bitset<std::size_t>;
+using Bitset = DynamicBitset<std::size_t>;
 
 using BitsetMap = emhash8::HashMap<Bitset, std::size_t, BitsetHasherRapid>;
 using BitsetMap2 = emhash8::HashMap<Bitset, std::size_t, BitsetHasherRapidFirstBlock>;

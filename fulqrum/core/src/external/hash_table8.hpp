@@ -27,7 +27,7 @@
 
 // Fulqrum-specific edtis:
 // This file is an edited version of the original emhash8::HashMap.
-// It includes a new variable ``boost::dynamic_bitset<size_t> _bucket_occupancy``.
+// It includes a new variable ``DynamicBitset<size_t> _bucket_occupancy``.
 // The variable has ``_num_buckets`` number of bits, all initialized as 0s. During
 // insertion, if an item is inserted into a bucket, the corresponding bit will be
 // set to 1.
@@ -66,7 +66,7 @@
 #include <algorithm>
 #include <memory>
 
-#include <boost/dynamic_bitset.hpp>
+#include "../dynamic_bitset.hpp"
 
 #if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
 #include <xmmintrin.h>
@@ -1962,7 +1962,7 @@ private:
     size_type _num_buckets;
     size_type _num_filled;
     size_type _last;
-    boost::dynamic_bitset<size_t> _bucket_occupancy;
+    DynamicBitset<size_t> _bucket_occupancy;
 #if EMH_HIGH_LOAD
     size_type _ehead;
 #endif

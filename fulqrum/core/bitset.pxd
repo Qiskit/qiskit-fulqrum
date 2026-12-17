@@ -14,21 +14,21 @@ from libcpp.string cimport string
 from libcpp.vector cimport vector
 from libcpp cimport bool
 
-cdef extern from "<boost/dynamic_bitset.hpp>" namespace "boost":
+cdef extern from "src/dynamic_bitset.hpp":
 
-    cdef cppclass dynamic_bitset[T]:
-        dynamic_bitset()
-        dynamic_bitset(size_t)
-        dynamic_bitset(size_t, size_t)
-        dynamic_bitset(string, size_t, size_t)
+    cdef cppclass DynamicBitset[T]:
+        DynamicBitset()
+        DynamicBitset(size_t)
+        DynamicBitset(size_t, size_t)
+        DynamicBitset(string, size_t, size_t)
 
         vector[T] m_bits
 
-        bint operator==(const dynamic_bitset&, const dynamic_bitset&)
-        bint operator!=(const dynamic_bitset&, const dynamic_bitset&)
+        bint operator==(const DynamicBitset&, const DynamicBitset&)
+        bint operator!=(const DynamicBitset&, const DynamicBitset&)
         bint operator[](size_t)
-        bint operator<(const dynamic_bitset&, const dynamic_bitset&)
-        bint operator>(const dynamic_bitset&, const dynamic_bitset&)
+        bint operator<(const DynamicBitset&, const DynamicBitset&)
+        bint operator>(const DynamicBitset&, const DynamicBitset&)
 
         void resize(size_t)
         void set(size_t)
@@ -49,10 +49,10 @@ cdef extern from "<boost/dynamic_bitset.hpp>" namespace "boost":
         void push_back(bool)
 
     # Need to specify type here instead of T
-    cdef void to_string(dynamic_bitset[size_t]&, string&)
+    cdef void to_string(DynamicBitset[size_t]&, string&)
 
 # typedef the kind we want which is always size_t
-ctypedef dynamic_bitset[size_t] bitset_t
+ctypedef DynamicBitset[size_t] bitset_t
 
 
 

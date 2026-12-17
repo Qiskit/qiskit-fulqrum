@@ -29,8 +29,8 @@
 #include "element_evaluator.hpp"
 #include "elements.hpp"
 #include "offdiag_grouping.hpp"
+#include "dynamic_bitset.hpp"
 #include "type2_group_table.hpp"
-#include <boost/dynamic_bitset.hpp>
 
 // Builds the CSR structure for a type-2 subspace Hamiltonian.
 //
@@ -173,7 +173,7 @@ void csr_matrix_builder2(const std::vector<OperatorTerm_t>& terms,
         std::vector<uint8_t> rsb_buf;
         std::vector<char> low_pair_ok(table.low_pairs.size());
         std::vector<char> high_pair_ok(table.high_pairs.size());
-        boost::dynamic_bitset<std::size_t> col_vec;
+        DynamicBitset<std::size_t> col_vec;
         std::size_t col_idx;
         U val;
 
@@ -219,7 +219,7 @@ void csr_matrix_builder2(const std::vector<OperatorTerm_t>& terms,
             {
                 for(std::size_t row_in_block = 0; row_in_block < bn; ++row_in_block)
                 {
-                    const boost::dynamic_bitset<std::size_t>& row =
+                    const DynamicBitset<std::size_t>& row =
                         bitsets[r0 + row_in_block].first;
                     const uint8_t* row_set_bits = rsb_buf.data() + row_in_block * rsb_w;
                     type2_prefilter_pairs(table,

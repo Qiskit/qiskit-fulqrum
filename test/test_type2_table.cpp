@@ -297,7 +297,7 @@ TEST_CASE("Type-2 table chooses the exact half key for a narrow operator")
 
 TEST_CASE("Half key reads the requested bit range")
 {
-    boost::dynamic_bitset<std::size_t> bits(8);
+    DynamicBitset<std::size_t> bits(8);
     bits[0] = 1;
     bits[3] = 1;
     bits[5] = 1;
@@ -313,7 +313,7 @@ TEST_CASE("Half key reads the requested bit range")
 
 TEST_CASE("Range parity counts the set bits between two flips")
 {
-    boost::dynamic_bitset<std::size_t> bits(8);
+    DynamicBitset<std::size_t> bits(8);
     bits[2] = 1;
     bits[4] = 1;
 

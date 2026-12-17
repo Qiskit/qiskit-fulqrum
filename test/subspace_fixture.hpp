@@ -66,7 +66,7 @@ struct SubspaceFixture
             KeyBitset key(width);
             std::copy_n(keys.data() + i, words, key.m_bits.data());
             std::string text;
-            boost::to_string(key, text);
+            to_string(key, text);
             out.push_back(text);
         }
         std::sort(out.begin(), out.end());

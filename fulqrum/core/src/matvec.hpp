@@ -24,8 +24,8 @@
 #include "constants.hpp"
 #include "element_evaluator.hpp"
 #include "elements.hpp"
+#include "dynamic_bitset.hpp"
 #include "offdiag_grouping.hpp"
-#include <boost/dynamic_bitset.hpp>
 
 template <typename T>
 void omp_matvec(const std::vector<OperatorTerm_t>& terms,
@@ -97,7 +97,7 @@ void omp_matvec(const std::vector<OperatorTerm_t>& terms,
             // Per-thread scratch buffers, allocated once and reused for all
             // blocks assigned to this thread (avoids per-row heap allocation).
             std::vector<uint8_t> rsb_buf; // row_set_bits for BLK rows
-            boost::dynamic_bitset<std::size_t> col_vec(width);
+            DynamicBitset<std::size_t> col_vec(width);
             const std::size_t num_col_blocks = col_vec.num_blocks();
 
 #pragma omp for schedule(dynamic)
@@ -113,7 +113,7 @@ void omp_matvec(const std::vector<OperatorTerm_t>& terms,
                 rsb_buf.assign(bn * rsb_w, 0);
                 for(std::size_t row_in_block = 0; row_in_block < bn; ++row_in_block)
                 {
-                    const boost::dynamic_bitset<std::size_t>& row =
+                    const DynamicBitset<std::size_t>& row =
                         bitsets[r0 + row_in_block].first;
                     uint8_t* dst = rsb_buf.data() + row_in_block * rsb_w;
                     for(std::size_t b = 0; b < row.num_blocks(); ++b)
@@ -147,7 +147,7 @@ void omp_matvec(const std::vector<OperatorTerm_t>& terms,
                             continue; // continue onto new row
 
                         const std::size_t kk = r0 + row_in_block;
-                        const boost::dynamic_bitset<std::size_t>& row = bitsets[kk].first;
+                        const DynamicBitset<std::size_t>& row = bitsets[kk].first;
                         std::memcpy(col_vec.m_bits.data(),
                                     row.m_bits.data(),
                                     num_col_blocks * sizeof(std::size_t));

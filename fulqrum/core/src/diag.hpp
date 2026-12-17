@@ -23,9 +23,9 @@
 #include "bitset_hashmap.hpp"
 #include "bitset_utils.hpp"
 #include "checked_size.hpp"
+#include "dynamic_bitset.hpp"
 #include "element_evaluator.hpp"
 #include "elements.hpp"
-#include <boost/dynamic_bitset.hpp>
 
 /**
  * Populate the diagonal vector for a given diagonal operator
@@ -56,7 +56,7 @@ inline void compute_diag_vector(const bitset_map_namespace::BitsetHashMapWrapper
     for(kk = 0; kk < subspace_dim; kk++)
     {
         T val = 0;
-        const boost::dynamic_bitset<size_t>& row = bitsets[kk].first;
+        const DynamicBitset<size_t>& row = bitsets[kk].first;
         val = term_sum<T>(masks, 0, masks.real_values.size(), row.m_bits.data());
         diag_vec[kk] += val; // += here since const_energy (if any) is already included in diag
     }
@@ -71,7 +71,7 @@ inline void compute_diag_vector(const bitset_map_namespace::BitsetHashMapWrapper
  * @param val Variable storing the element value
  */
 template <typename T>
-inline void single_bitstring_diagonal(const boost::dynamic_bitset<size_t>& row,
+inline void single_bitstring_diagonal(const DynamicBitset<size_t>& row,
                                       const std::vector<OperatorTerm>& diag_terms,
                                       T& val)
 {
@@ -231,7 +231,7 @@ inline void fast_diag_term_sort(QubitOperator& oper)
  * @param val Variable storing the element value
  */
 template <typename T>
-inline void single_bitstring_diagonal_fast(const boost::dynamic_bitset<size_t>& row,
+inline void single_bitstring_diagonal_fast(const DynamicBitset<size_t>& row,
                                            const TermMasks& masks,
                                            const std::vector<std::size_t>& row_ptrs,
                                            T& val)
@@ -300,8 +300,8 @@ inline void single_bitstring_diagonal_fast(const boost::dynamic_bitset<size_t>& 
  * sorted; nflip must be <=4 (2 or 4).
  */
 template <typename T>
-inline T single_bitstring_diagonal_delta_fast(const boost::dynamic_bitset<size_t>& row,
-                                              const boost::dynamic_bitset<size_t>& col,
+inline T single_bitstring_diagonal_delta_fast(const DynamicBitset<size_t>& row,
+                                              const DynamicBitset<size_t>& col,
                                               const std::vector<width_t>& row_occ,
                                               const TermMasks& masks,
                                               const std::vector<std::size_t>& row_ptrs,
@@ -309,7 +309,7 @@ inline T single_bitstring_diagonal_delta_fast(const boost::dynamic_bitset<size_t
                                               const unsigned int nflip,
                                               const T e_row)
 {
-    auto g = [&](width_t a, width_t b, const boost::dynamic_bitset<size_t>& det) -> T {
+    auto g = [&](width_t a, width_t b, const DynamicBitset<size_t>& det) -> T {
         const width_t lo = a < b ? a : b;
         const width_t hi = a < b ? b : a;
         const std::size_t index = row_ptrs[lo] + (hi - lo);
@@ -425,7 +425,7 @@ inline void compute_diag_vector_fast(const bitset_map_namespace::BitsetHashMapWr
     for(kk = 0; kk < subspace_dim; kk++)
     {
         T val = 0;
-        const boost::dynamic_bitset<size_t>& row = bitsets[kk].first;
+        const DynamicBitset<size_t>& row = bitsets[kk].first;
         single_bitstring_diagonal_fast(row, masks, row_ptrs, val);
         diag_vec[kk] += val; // += here since const_energy (if any) is already included in diag
     }
@@ -433,13 +433,13 @@ inline void compute_diag_vector_fast(const bitset_map_namespace::BitsetHashMapWr
 
 template <typename T>
 inline void
-single_bitstring_diagonal(const boost::dynamic_bitset<size_t>& row, const TermMasks& masks, T& val)
+single_bitstring_diagonal(const DynamicBitset<size_t>& row, const TermMasks& masks, T& val)
 {
     val = term_sum<T>(masks, 0, masks.real_values.size(), row.m_bits.data());
 }
 
 template <typename T>
-inline void single_bitstring_diagonal_fast(const boost::dynamic_bitset<size_t>& row,
+inline void single_bitstring_diagonal_fast(const DynamicBitset<size_t>& row,
                                            const std::vector<OperatorTerm>& diag_terms,
                                            const std::vector<std::size_t>& row_ptrs,
                                            T& val)
@@ -449,8 +449,8 @@ inline void single_bitstring_diagonal_fast(const boost::dynamic_bitset<size_t>& 
 }
 
 template <typename T>
-inline T single_bitstring_diagonal_delta_fast(const boost::dynamic_bitset<size_t>& row,
-                                              const boost::dynamic_bitset<size_t>& col,
+inline T single_bitstring_diagonal_delta_fast(const DynamicBitset<size_t>& row,
+                                              const DynamicBitset<size_t>& col,
                                               const std::vector<width_t>& row_occ,
                                               const std::vector<OperatorTerm>& diag_terms,
                                               const std::vector<std::size_t>& row_ptrs,

@@ -11,21 +11,18 @@
  * copyright notice, and modified files need to carry a notice indicating
  * that they have been altered from the originals.
  */
-#ifndef BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#    define BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#endif
 #pragma once
 // base.hpp brings in bitset_hashmap.hpp, which holds rapidhashMicro. Do not
 // include external/rapidhash.h here, because that header has no include guard.
 #include "base.hpp"
 #include "bitset_utils.hpp"
 #include "constants.hpp"
+#include "dynamic_bitset.hpp"
 #include "element_evaluator.hpp"
 #include "elements.hpp"
 #include "offdiag_grouping.hpp"
 #include <algorithm>
 #include <array>
-#include <boost/dynamic_bitset.hpp>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -255,7 +252,7 @@ inline bool term_is_compat_jw_4flip(const OperatorTerm_t& term, const width_t* _
  * @return 1 if the range holds an odd number of set bits, else 0.
  */
 inline std::size_t
-range_parity(const boost::dynamic_bitset<std::size_t>& row, const width_t lo, const width_t hi)
+range_parity(const DynamicBitset<std::size_t>& row, const width_t lo, const width_t hi)
 {
     if(lo >= hi)
     {
@@ -291,7 +288,7 @@ range_parity(const boost::dynamic_bitset<std::size_t>& row, const width_t lo, co
  *
  * @return -1.0 or 1.0.
  */
-inline double jw_4flip_sign(const boost::dynamic_bitset<std::size_t>& row,
+inline double jw_4flip_sign(const DynamicBitset<std::size_t>& row,
                             const width_t* __restrict flips)
 {
     const std::size_t parity =
@@ -318,7 +315,7 @@ inline double jw_4flip_sign(const boost::dynamic_bitset<std::size_t>& row,
  *
  * @return The bits of the range, in the low bits of the result.
  */
-inline std::uint64_t half_bits(const boost::dynamic_bitset<std::size_t>& bitset,
+inline std::uint64_t half_bits(const DynamicBitset<std::size_t>& bitset,
                                const width_t lo,
                                const width_t hi,
                                const width_t flip_a = MAX_WIDTH,
@@ -356,7 +353,7 @@ inline std::uint64_t half_bits(const boost::dynamic_bitset<std::size_t>& bitset,
  * can give the same hash in rare cases, therefore a set of these keys gives false
  * positives. A false positive costs one subspace look-up and never changes a result.
  */
-inline std::uint64_t half_hash(const boost::dynamic_bitset<std::size_t>& bitset,
+inline std::uint64_t half_hash(const DynamicBitset<std::size_t>& bitset,
                                const width_t lo,
                                const width_t hi,
                                const width_t flip_a = MAX_WIDTH,
@@ -443,7 +440,7 @@ struct Type2GroupTable
         return !low_pairs.empty();
     }
 
-    std::uint64_t half_key(const boost::dynamic_bitset<std::size_t>& bitset,
+    std::uint64_t half_key(const DynamicBitset<std::size_t>& bitset,
                            const width_t lo,
                            const width_t hi,
                            const width_t flip_a = MAX_WIDTH,
@@ -675,7 +672,7 @@ inline void fill_block_row_bits(const SubspaceEntry* __restrict bitsets,
     row_bits.assign(num_rows * row_stride, 0);
     for(std::size_t row_in_block = 0; row_in_block < num_rows; row_in_block++)
     {
-        const boost::dynamic_bitset<std::size_t>& row = bitsets[first_row + row_in_block].first;
+        const DynamicBitset<std::size_t>& row = bitsets[first_row + row_in_block].first;
         uint8_t* dst = row_bits.data() + row_in_block * row_stride;
         for(std::size_t block = 0; block < row.num_blocks(); block++)
         {
@@ -723,8 +720,8 @@ inline bool type2_row_pattern_allowed(const Type2GroupTable& table,
 template <typename ValueT>
 inline bool type2_lookup_column(const Type2RowInputs<ValueT>& inputs,
                                 const GroupIndsView& group_inds,
-                                const boost::dynamic_bitset<std::size_t>& row,
-                                boost::dynamic_bitset<std::size_t>& col_vec,
+                                const DynamicBitset<std::size_t>& row,
+                                DynamicBitset<std::size_t>& col_vec,
                                 std::size_t& col_idx)
 {
     col_vec = row;
@@ -759,7 +756,7 @@ inline bool type2_standard_element(const Type2RowInputs<ValueT>& inputs,
                                    const std::size_t row_index,
                                    const uint8_t* __restrict row_set_bits,
                                    const std::size_t group,
-                                   boost::dynamic_bitset<std::size_t>& col_vec,
+                                   DynamicBitset<std::size_t>& col_vec,
                                    std::size_t& col_idx,
                                    ValueT& value)
 {
@@ -778,7 +775,7 @@ inline bool type2_standard_element(const Type2RowInputs<ValueT>& inputs,
         return false;
     }
 
-    const boost::dynamic_bitset<std::size_t>& row = inputs.bitsets[row_index].first;
+    const DynamicBitset<std::size_t>& row = inputs.bitsets[row_index].first;
     if(!type2_lookup_column(inputs, group_inds, row, col_vec, col_idx))
     {
         return false;
@@ -800,7 +797,7 @@ inline bool type2_direct_element(const Type2RowInputs<ValueT>& inputs,
                                  const std::size_t row_index,
                                  const uint8_t* __restrict row_set_bits,
                                  const std::size_t group,
-                                 boost::dynamic_bitset<std::size_t>& col_vec,
+                                 DynamicBitset<std::size_t>& col_vec,
                                  std::size_t& col_idx,
                                  ValueT& value)
 {
@@ -810,7 +807,7 @@ inline bool type2_direct_element(const Type2RowInputs<ValueT>& inputs,
         return false;
     }
 
-    const boost::dynamic_bitset<std::size_t>& row = inputs.bitsets[row_index].first;
+    const DynamicBitset<std::size_t>& row = inputs.bitsets[row_index].first;
     if(!type2_lookup_column(inputs, group_inds, row, col_vec, col_idx))
     {
         return false;
@@ -840,7 +837,7 @@ inline bool type2_direct_element(const Type2RowInputs<ValueT>& inputs,
  */
 template <typename HashSetT>
 inline void type2_prefilter_pairs(const Type2GroupTable& table,
-                                  const boost::dynamic_bitset<std::size_t>& row,
+                                  const DynamicBitset<std::size_t>& row,
                                   const uint8_t* __restrict row_set_bits,
                                   const HashSetT& low_half_set,
                                   const HashSetT& high_half_set,

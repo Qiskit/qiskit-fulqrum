@@ -11,12 +11,9 @@
  * copyright notice, and modified files need to carry a notice indicating
  * that they have been altered from the originals.
  */
-#ifndef BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#    define BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#endif
 #pragma once
 #include "base.hpp"
-#include <boost/dynamic_bitset.hpp>
+#include "dynamic_bitset.hpp"
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
@@ -54,8 +51,8 @@ const double REAL_OPER_ELEMENTS[28] = {
  * @param out The complex number to accumulate to
  */
 template <typename T>
-void accum_element(const boost::dynamic_bitset<std::size_t>& row,
-                   const boost::dynamic_bitset<std::size_t>& col,
+void accum_element(const DynamicBitset<std::size_t>& row,
+                   const DynamicBitset<std::size_t>& col,
                    const std::vector<width_t>& inds,
                    const std::vector<unsigned char>& val,
                    const std::complex<double>& coeff,

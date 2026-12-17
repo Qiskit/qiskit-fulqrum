@@ -11,15 +11,12 @@
  * copyright notice, and modified files need to carry a notice indicating
  * that they have been altered from the originals.
  */
-#ifndef BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#    define BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#endif
 #pragma once
 #include "base.hpp"
 #include "bitset_hashmap.hpp"
 #include "constants.hpp"
+#include "dynamic_bitset.hpp"
 #include <algorithm>
-#include <boost/dynamic_bitset.hpp>
 #include <vector>
 
 /**
@@ -29,7 +26,7 @@
  * @param arr Pointer to array of indices which to flip
  * @param size The size of the array
  */
-inline void flip_bits(boost::dynamic_bitset<std::size_t>& bitset,
+inline void flip_bits(DynamicBitset<std::size_t>& bitset,
                       const width_t* __restrict arr,
                       const width_t size)
 {
@@ -50,7 +47,7 @@ inline void flip_bits(boost::dynamic_bitset<std::size_t>& bitset,
  * @param val The value representing each operator
  * @param N Number of non-ID operators in the term
  */
-inline void get_column_bitset(boost::dynamic_bitset<std::size_t>& col,
+inline void get_column_bitset(DynamicBitset<std::size_t>& col,
                               const std::vector<width_t>& __restrict pos,
                               const std::vector<unsigned char>& __restrict val,
                               const width_t N)
@@ -69,8 +66,8 @@ inline void get_column_bitset(boost::dynamic_bitset<std::size_t>& col,
 
 inline void bitset_column_index(const std::size_t start,
                                 const std::size_t stop,
-                                const boost::dynamic_bitset<std::size_t>& col,
-                                const std::vector<boost::dynamic_bitset<std::size_t>>& subspace,
+                                const DynamicBitset<std::size_t>& col,
+                                const std::vector<DynamicBitset<std::size_t>>& subspace,
                                 std::size_t& col_idx)
 {
     std::size_t kk;
@@ -117,7 +114,7 @@ bitset_ladder_int(const uint8_t* row, const width_t* __restrict inds, const widt
  * @param size The size of the proj array
  */
 inline bool passes_proj_validation(const OperatorTerm_t* __restrict term,
-                                   const boost::dynamic_bitset<std::size_t>& bitset)
+                                   const DynamicBitset<std::size_t>& bitset)
 {
     std::size_t kk;
     width_t block_num, block_idx;
@@ -157,7 +154,7 @@ inline void compute_orbital_occupancies(const bitset_map_namespace::BitsetHashMa
     std::size_t kk;
     for(kk = 0; kk < subspace_dim; kk++)
     {
-        const boost::dynamic_bitset<size_t>& row = bitsets[kk].first;
+        const DynamicBitset<size_t>& row = bitsets[kk].first;
         std::vector<std::size_t> set_indices;
         for(size_t block = 0; block < row.num_blocks(); block++)
         {
@@ -185,11 +182,11 @@ inline void compute_orbital_occupancies(const bitset_map_namespace::BitsetHashMa
  * code from:
  * https://lemire.me/blog/2018/02/21/iterating-over-set-bits-quickly/
  *
- * @param row Bitstring in boost::dynamic_bitset<> format that will be converted
+ * @param row Bitstring in DynamicBitset<> format that will be converted
  * into a vector of only 1s and 0s.
  * @param row_set_bits Vector to hold bits of ``row`` bitset.
  */
-inline void bitset_to_bitvec(const boost::dynamic_bitset<size_t>& row,
+inline void bitset_to_bitvec(const DynamicBitset<size_t>& row,
                              std::vector<uint8_t>& row_set_bits)
 {
     for(size_t block = 0; block < row.num_blocks(); block++)
@@ -208,11 +205,11 @@ inline void bitset_to_bitvec(const boost::dynamic_bitset<size_t>& row,
 /**
  * Finds all the set bits in a bit-string
  *
- * @param row Bitstring in boost::dynamic_bitset<> format
- * 
- * @return Unordered map with indices of zero bits in the bit-string 
+ * @param row Bitstring in DynamicBitset<> format
+ *
+ * @return Unordered map with indices of zero bits in the bit-string
  */
-inline std::vector<width_t> set_bit_indices(const boost::dynamic_bitset<size_t>& row)
+inline std::vector<width_t> set_bit_indices(const DynamicBitset<size_t>& row)
 {
     std::vector<width_t> set_bits;
 

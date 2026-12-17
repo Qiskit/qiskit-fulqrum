@@ -30,7 +30,7 @@ include "includes/bitset_hashmap_header.pxi"
 
 
 cdef class Bitset:
-    """Bitset wrapper for Boost dynamic_bitset
+    """Bitset wrapper for DynamicBitset
     """
     def __cinit__(self, str bitstring = ''):
         cdef string temp = bitstring

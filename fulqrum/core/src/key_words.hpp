@@ -13,10 +13,6 @@
  */
 #pragma once
 
-#ifndef BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#    define BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS
-#endif
-
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -27,10 +23,10 @@
 #endif
 
 #include "constants.hpp"
-#include <boost/dynamic_bitset.hpp>
+#include "dynamic_bitset.hpp"
 
 using KeyWord = std::size_t;
-using KeyBitset = boost::dynamic_bitset<KeyWord>;
+using KeyBitset = DynamicBitset<KeyWord>;
 
 inline constexpr unsigned int KEY_WORD_BITS = 8 * sizeof(KeyWord);
 inline constexpr std::size_t MAX_KEY_WORDS = (MAX_WIDTH + KEY_WORD_BITS - 1) / KEY_WORD_BITS;
