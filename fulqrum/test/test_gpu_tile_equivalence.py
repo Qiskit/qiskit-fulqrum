@@ -49,9 +49,9 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def fe4s4_operator(tmp_path_factory):
-    from fulqrum.convert import fcidump_to_fq_fermionic_op
+    from fulqrum.convert import fcidump_to_fq_op
 
-    op = fcidump_to_fq_fermionic_op(
+    op = fcidump_to_fq_op(
         str(fe4s4_fcidump(tmp_path_factory.mktemp("fe4s4")))
     ).extended_jw_transformation()
     return op, fe4s4_alpha_strings()

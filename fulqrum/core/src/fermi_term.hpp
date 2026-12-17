@@ -235,6 +235,9 @@ inline void jw_term(const FermionicTerm_t& fermi_term, OperatorTerm_t& qubit_ter
         }
     } // end kk loop
     qubit_term.coeff *= phase;
+    // elements are added high to low, so must reverse to get correct order
+    std::reverse(qubit_term.indices.begin(), qubit_term.indices.end());
+    std::reverse(qubit_term.values.begin(), qubit_term.values.end());
 }
 
 // Converts internal operator code into a deflated index.
@@ -246,11 +249,12 @@ inline int collapse_value(unsigned char x)
     return collapse_lookup[x];
 }
 
-inline void deflate_term_indices(const FermionicTerm& term,
-                                 FermionicTerm& out_term,
-                                 const std::vector<int>& collapsed_values)
+inline FermionicTerm deflate_term_indices(const FermionicTerm& term)
 {
+    static const std::vector<int> collapsed_values = {
+            1, -1, 5, -1, -1, 2, -1, 6, -1, 5, -1, 1, 6, -1, 2, -1};
     const std::size_t num_elems = term.data.size();
+    FermionicTerm out_term;
     out_term.data.reserve(num_elems);
 
     std::size_t num_touched = 0;
@@ -268,7 +272,7 @@ inline void deflate_term_indices(const FermionicTerm& term,
                 // This operator becomes a null operator so get rid of whole term
                 if(temp_int < 0)
                 {
-                    return;
+                    return out_term;
                 }
                 current_value = static_cast<unsigned char>(temp_int);
                 ++num_touched;
@@ -285,4 +289,5 @@ inline void deflate_term_indices(const FermionicTerm& term,
     }
     out_term.coeff = term.coeff;
     set_term_proj_indices_fermi(out_term);
+    return out_term;
 }
