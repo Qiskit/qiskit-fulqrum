@@ -366,11 +366,38 @@ public:
     /**
      * Returns the number of set bits.
      */
-    size_type count() const
+    size_type count() const noexcept
     {
-        size_type total = 0;
-        for(const Block block : m_bits)
-            total += static_cast<size_type>(__builtin_popcountll(block));
+        const size_type num = m_bits.size();
+        if(num == 0)
+            return 0;
+
+        const Block* data = m_bits.data();
+        if(num == 1)
+            return static_cast<size_type>(__builtin_popcountll(data[0]));
+        if(num == 2)
+            return static_cast<size_type>(__builtin_popcountll(data[0]) +
+                                          __builtin_popcountll(data[1]));
+
+        size_type total0 = 0;
+        size_type total1 = 0;
+        size_type total2 = 0;
+        size_type total3 = 0;
+
+        size_type i = 0;
+        for(; i + 3 < num; i += 4)
+        {
+            total0 += static_cast<size_type>(__builtin_popcountll(data[i]));
+            total1 += static_cast<size_type>(__builtin_popcountll(data[i + 1]));
+            total2 += static_cast<size_type>(__builtin_popcountll(data[i + 2]));
+            total3 += static_cast<size_type>(__builtin_popcountll(data[i + 3]));
+        }
+
+        size_type total = (total0 + total1) + (total2 + total3);
+        for(; i < num; ++i)
+        {
+            total += static_cast<size_type>(__builtin_popcountll(data[i]));
+        }
         return total;
     }
 
