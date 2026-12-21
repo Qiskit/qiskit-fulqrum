@@ -128,7 +128,12 @@ from .tables import (
     pair_table_rows,
 )
 from .wide_sign_check import beta_word_sign_error, check_enabled, double_sign_error
-from .tile_tables import cross_sector_table, cross_table, edge_values, tile_input_error
+from .tile_tables import (
+    TileTableSession,
+    edge_values,
+    fast_aabb_coefficients,
+    tile_input_error,
+)
 from .term_tables import (
     _assert_aa_bb_factor_cache_invariance,
     _assert_aaaa_bbbb_proj_invariance,
@@ -728,7 +733,9 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._xterm_scratch_bytes = int(tuned.value("scratch_mib")) << 20
         self._aabb_lbg = bool(tuned.value("label_batching")) and self._aabb_clique_mma
         self._aabb_lbg_state: dict = {}
+        self._aabb_lbg_rsl_cache: dict = {}
         self._xterm_scratch = None
+        self._shared_arm_scratch = None
         self._xterm_flag = None
         self._bbbb_class_enabled = bool(tuned.value("bbbb_class"))
         self._bbbb_class_min = int(self._config.value("FQ_BBBB_CLASS_MIN_SIZE"))
@@ -881,6 +888,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._d_grp4_ht_bitset = None
         self._grp4_ht_mask = 0
         self._tile_tables = None
+        self._host_tile_tables = None
+        self._host_aabb_g = None
         self._d_alpha_uniq = None
         self._d_beta_uniq = None
         self._num_alpha = 0
@@ -1283,10 +1292,14 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 self._n_a_local,
                 num_alpha,
             )
-            diag = np.array(diag_flat, dtype=np.float64)
+            diag = np.asarray(diag_flat, dtype=np.float64)
         else:
             diag = np.zeros(self._n_local, dtype=np.float64)
-        return diag + self._const_energy
+
+        if self._const_energy != 0.0:
+            return diag + self._const_energy
+
+        return diag
 
     @property
     def source_ranks(self) -> tuple[int, ...]:
@@ -1721,8 +1734,10 @@ class TileGPUResidentHamiltonian(LinearOperator):
                     f"the GPU operator supports 1 to {limit} {name} qubits; got {width}"
                 )
         for name, strings in (("alpha", self._alpha_uniq), ("beta", self._beta_uniq)):
-            counts = sorted(set(popcount_w(strings).tolist()))
-            if len(counts) > 1:
+            pc = popcount_w(strings)
+
+            if pc.size > 1 and np.any(pc != pc[0]):
+                counts = sorted(set(pc.tolist()))
                 raise ValueError(
                     f"the GPU operator needs one electron count in the {name} strings; "
                     f"got counts {counts}"
@@ -2019,14 +2034,21 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._set_bra_self_tables(self_tables)
         self._build_source_tile_tables(self_tables)
         step("source_tile_tables")
-        if self._host_arms:
-            started = time.perf_counter()
-            self._build_host_arm_values()
-            self._construction_timing["host_arm_values_build"] = (
-                time.perf_counter() - started
-            )
-        step("host_arm_values")
-        self._build_aabb_plans(self_tables)
+
+        try:
+            if self._host_arms:
+                started = time.perf_counter()
+                self._build_host_arm_values()
+                self._construction_timing["host_arm_values_build"] = (
+                    time.perf_counter() - started
+                )
+
+            step("host_arm_values")
+            self._build_aabb_plans(self_tables)
+        finally:
+            self._host_tile_tables = None
+            self._host_aabb_g = None
+
         self._self_beta_graph_cache = None
         step("aabb_plans")
         self._operator_bytes = self._operator_table_bytes()
@@ -2196,7 +2218,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._d_diag_beta = _to_device(diag_beta, np.float64)
         n_beta_qubits = int(pieces.shape[1])
         d_pieces = _to_device(pieces, np.float64)
-        d_beta_bra = _to_device(self._beta_bra, np.uint64)
+        d_beta_bra = self._d_beta_uniq[self._b0 : self._b1]
         qubits = cupy.arange(n_beta_qubits, dtype=cupy.uint64).reshape(n_beta_qubits, 1)
         z_beta = 1.0 - 2.0 * (
             (d_beta_bra.reshape(1, -1) >> qubits) & cupy.uint64(1)
@@ -2256,9 +2278,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         if grp4_direct is None:
             return
         if self._host_arms:
-            g_dense = aabb_coefficients(
-                cross_sector_table(spmv), self._num_alpha, self._num_beta
-            )
+            g_dense = fast_aabb_coefficients(spmv, self._num_alpha, self._num_beta)
         else:
             g_dense = _build_aabb_g_dense(
                 np.ascontiguousarray(gpu_data["grp_offdiag_inds"]),
@@ -2267,6 +2287,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 self._num_alpha,
                 self._num_beta,
             )
+        self._host_aabb_g = g_dense
         self._d_aabb_g = _to_device(g_dense, np.float64)
         self._aabb_csr_bytes += int(self._d_aabb_g.nbytes)
 
@@ -2312,19 +2333,47 @@ class TileGPUResidentHamiltonian(LinearOperator):
 
         started = time.perf_counter()
         alpha_peers, beta_peers, source_coords = self._table_coordinates()
-        options = TableOptions(self._num_alpha, self._aabb_factored)
-        self._tile_tables, host_seconds, upload_seconds = build_tile_tables(
-            self_tables,
-            self._alpha_bra,
-            self._beta_bra,
-            (self._coord_alpha, self._coord_beta),
-            alpha_peers,
-            beta_peers,
-            source_coords,
-            self._flip_masks,
-            options,
-            threads=self._build_threads,
+        options = TableOptions(
+            self._num_alpha,
+            self._aabb_factored,
+            upload_positions=not self._host_arms,
         )
+        keep_host = bool(self._host_arms or self._aabb_factored)
+
+        if keep_host:
+            (
+                self._tile_tables,
+                self._host_tile_tables,
+                host_seconds,
+                upload_seconds,
+            ) = build_tile_tables(
+                self_tables,
+                self._alpha_bra,
+                self._beta_bra,
+                (self._coord_alpha, self._coord_beta),
+                alpha_peers,
+                beta_peers,
+                source_coords,
+                self._flip_masks,
+                options,
+                threads=self._build_threads,
+                keep_host=True,
+            )
+        else:
+            self._host_tile_tables = None
+            self._tile_tables, host_seconds, upload_seconds = build_tile_tables(
+                self_tables,
+                self._alpha_bra,
+                self._beta_bra,
+                (self._coord_alpha, self._coord_beta),
+                alpha_peers,
+                beta_peers,
+                source_coords,
+                self._flip_masks,
+                options,
+                threads=self._build_threads,
+            )
+
         self._aabb_csr_bytes += self._tile_tables.cross_sector_bytes()
         timing = self._construction_timing
         timing["peer_csr_cache_build"] = time.perf_counter() - started
@@ -2579,6 +2628,114 @@ class TileGPUResidentHamiltonian(LinearOperator):
             )
         return np.ascontiguousarray(words[:, 0])
 
+    @staticmethod
+    def _gpu_pair_table(
+        session,
+        sector: int,
+        other_begin: int,
+        other_end: int,
+        orbitals: int,
+        other_orbitals: int,
+        other_keys: np.ndarray,
+        tolerance: float,
+        transpose: bool,
+        threads: int,
+    ):
+        import cupy
+
+        n_rows = int(other_end - other_begin)
+
+        if orbitals > 1:
+            n_pairs = orbitals * (orbitals - 1) // 2
+        else:
+            n_pairs = 0
+
+        if transpose:
+            shape = (n_pairs, n_rows)
+        else:
+            shape = (n_rows, n_pairs)
+
+        if n_rows == 0 or n_pairs == 0:
+            return cupy.zeros(shape, dtype=cupy.float64)
+
+        weights = session.linear_pair_table_weights(sector, orbitals, other_orbitals)
+
+        if weights is None:
+            return cupy.asarray(
+                session.pair_table(
+                    sector,
+                    other_begin,
+                    other_end,
+                    orbitals,
+                    tolerance,
+                    transpose=transpose,
+                    threads=threads,
+                )
+            )
+
+        c0_0, w_0, c0_1, w_1 = weights
+        keys_slice = np.ascontiguousarray(
+            other_keys[other_begin:other_end], dtype=np.uint64
+        )
+        d_keys = cupy.asarray(keys_slice)
+
+        if d_keys.ndim == 1:
+            shifts = cupy.arange(other_orbitals, dtype=cupy.uint64)
+            d_occ = ((d_keys[:, None] >> shifts[None, :]) & cupy.uint64(1)).astype(
+                cupy.float64
+            )
+        else:
+            d_occ = cupy.empty((n_rows, other_orbitals), dtype=cupy.float64)
+            n_words = int(d_keys.shape[1])
+
+            for w in range(n_words):
+                lo = w * 64
+                hi = min(lo + 64, other_orbitals)
+
+                if lo >= hi:
+                    break
+
+                shifts = cupy.arange(hi - lo, dtype=cupy.uint64)
+                d_occ[:, lo:hi] = (
+                    (d_keys[:, w : w + 1] >> shifts[None, :]) & cupy.uint64(1)
+                ).astype(cupy.float64)
+
+        d_w0 = cupy.asarray(w_0)
+        d_c0 = cupy.asarray(c0_0)
+
+        if not transpose:
+            d_out = d_occ @ d_w0
+            d_out += d_c0[None, :]
+        else:
+            d_w0_t = cupy.ascontiguousarray(d_w0.T)
+            d_occ_t = cupy.ascontiguousarray(d_occ.T)
+            d_out = d_w0_t @ d_occ_t
+            d_out += d_c0[:, None]
+
+        if not (np.array_equal(c0_0, c0_1) and np.array_equal(w_0, w_1)):
+            d_dw = cupy.asarray(w_0 - w_1)
+            d_dc = cupy.asarray(c0_0 - c0_1)
+            d_diff = d_occ @ d_dw
+            d_diff += d_dc[None, :]
+            asymmetry = float(cupy.max(cupy.abs(d_diff)))
+
+            if transpose:
+                d_v1 = d_out.T - d_diff
+            else:
+                d_v1 = d_out - d_diff
+
+            largest = max(
+                float(cupy.max(cupy.abs(d_out))),
+                float(cupy.max(cupy.abs(d_v1))),
+            )
+
+            if asymmetry > tolerance * max(largest, 1.0):
+                raise ValueError(
+                    "a same-sector cross factor depends on the excitation direction"
+                )
+
+        return d_out
+
     def _build_host_arm_values(self) -> None:
 
         import cupy  # noqa: PLC0415
@@ -2594,42 +2751,62 @@ class TileGPUResidentHamiltonian(LinearOperator):
             sub[name] = sub.get(name, 0.0) + now - clock[0]
             clock[0] = now
 
-        aa_t = cupy.asarray(
-            chunked_pair_table(
-                lambda start, stop: cross_table(
-                    spmv, 0, self._b0 + start, self._b0 + stop, threads
-                ),
-                self._b1 - self._b0,
-                self._num_alpha,
-                DIRECTION_TOLERANCE,
-                pair_table_rows(self._num_alpha * (self._num_alpha - 1) // 2),
-            )
+        session = TileTableSession(spmv)
+        aa_t = self._gpu_pair_table(
+            session,
+            0,
+            self._b0,
+            self._b1,
+            self._num_alpha,
+            self._num_beta,
+            self._beta_uniq,
+            DIRECTION_TOLERANCE,
+            transpose=False,
+            threads=threads,
         )
         step("aa_pair_table")
-        bb_t = cupy.asarray(
-            chunked_pair_table(
-                lambda start, stop: cross_table(
-                    spmv, 1, self._a0 + start, self._a0 + stop, threads
-                ),
-                self._a1 - self._a0,
-                self._num_beta,
-                DIRECTION_TOLERANCE,
-                pair_table_rows(self._num_beta * (self._num_beta - 1) // 2),
-                transpose=True,
-            )
+        bb_t = self._gpu_pair_table(
+            session,
+            1,
+            self._a0,
+            self._a1,
+            self._num_beta,
+            self._num_alpha,
+            self._alpha_uniq,
+            DIRECTION_TOLERANCE,
+            transpose=True,
+            threads=threads,
         )
         step("bb_pair_table")
         self._arm_pair_rank = dict(aa=aa_t, bb=bb_t)
         self._arm_pair_bytes = int(aa_t.nbytes) + int(bb_t.nbytes)
+
+        if self._host_tile_tables is None:
+            host_sources = None
+        else:
+            host_sources = self._host_tile_tables.sources
+
         for src_rank in sorted(self._sources_2d):
             same_alpha, same_beta = self._same_coordinates(src_rank)
             view = self._tile_tables.sources[src_rank].launch_view
+
+            if host_sources is None:
+                host_src = None
+            else:
+                host_src = host_sources[src_rank]
+
             payload, keep = ArmPairTablesPayload(), []
+
             if same_beta:
-                self._fill_alpha_arms(src_rank, view, aa_t, payload, keep)
+                self._fill_alpha_arms(
+                    src_rank, view, aa_t, payload, keep, session, host_src
+                )
                 step("fill_alpha_arms")
+
             if same_alpha:
-                self._fill_beta_arms(src_rank, view, bb_t, payload, keep)
+                self._fill_beta_arms(
+                    src_rank, view, bb_t, payload, keep, session, host_src
+                )
                 step("fill_beta_arms")
             if same_beta and (self._aaaa_min_blocks or self._aaaa_identity_slot):
                 payload.aaaa_min_blocks = int(self._aaaa_min_blocks)
@@ -2655,7 +2832,31 @@ class TileGPUResidentHamiltonian(LinearOperator):
             " ".join(f"{name}={seconds:.3f}s" for name, seconds in sub.items()),
         )
 
-    def _edge_values(self, sector, view, name) -> tuple:
+    def _edge_values(self, sector, view, name, session=None, host_half=None) -> tuple:
+
+        if session is not None and host_half is not None:
+            s_csr = host_half.singles
+            d_csr = host_half.doubles
+
+            if sector:
+                bra_begin = self._b0
+            else:
+                bra_begin = self._a0
+
+            values = session.edge_values_split(
+                sector,
+                bra_begin,
+                s_csr.ptr,
+                s_csr.positions[0],
+                s_csr.positions[1],
+                d_csr.ptr,
+                d_csr.positions[0],
+                d_csr.positions[1],
+                d_csr.positions[2],
+                d_csr.positions[3],
+                self._build_threads,
+            )
+            return s_csr.ptr, d_csr.ptr, values
 
         import cupy  # noqa: PLC0415
 
@@ -2680,11 +2881,18 @@ class TileGPUResidentHamiltonian(LinearOperator):
         )
         return offsets[0], offsets[1], values
 
-    def _fill_alpha_arms(self, src_rank, view, aa_t, payload, keep) -> None:
+    def _fill_alpha_arms(
+        self, src_rank, view, aa_t, payload, keep, session=None, host_src=None
+    ) -> None:
 
         import cupy  # noqa: PLC0415
 
-        ptr, ptr4, edges = self._edge_values(0, view, "alpha")
+        if host_src is None:
+            host_alpha = None
+        else:
+            host_alpha = host_src.alpha
+
+        ptr, ptr4, edges = self._edge_values(0, view, "alpha", session, host_alpha)
         if int(ptr[-1]) > 0:
             sell = [
                 view[k]
@@ -2698,14 +2906,22 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 raise ValueError(
                     f"source {src_rank} has alpha single connections but no packed SELL tables"
                 )
-            signs = cupy.asnumpy(view["d_alpha2_asign"])[: int(ptr[-1])]
+            if host_alpha is not None and host_alpha.singles_sell is not None:
+                signs = host_alpha.asign[: int(ptr[-1])]
+                sell_off = host_alpha.singles_sell.off
+                sell_len = host_alpha.singles_sell.length
+            else:
+                signs = cupy.asnumpy(view["d_alpha2_asign"])[: int(ptr[-1])]
+                sell_off = cupy.asnumpy(sell[0])
+                sell_len = cupy.asnumpy(sell[1])
+
             self._check_host_signs(src_rank, edges, signs)
             c0_sell = cupy.asarray(
                 csr_to_sell_values(
                     edges["single_values"],
                     ptr,
-                    cupy.asnumpy(sell[0]),
-                    cupy.asnumpy(sell[1]),
+                    sell_off,
+                    sell_len,
                 )
             )
             keep.append(c0_sell)
@@ -2721,49 +2937,82 @@ class TileGPUResidentHamiltonian(LinearOperator):
             )
         values = edges["double_values"]
         if self._wide_sign_check:
+            if host_alpha is not None:
+                d4_pos = list(host_alpha.doubles.positions)
+            else:
+                d4_pos = [cupy.asnumpy(view[f"d_alpha4_p{k}"]) for k in range(4)]
+
             self._raise_on_sign_error(
                 double_sign_error(
                     ptr4,
-                    [cupy.asnumpy(view[f"d_alpha4_p{k}"]) for k in range(4)],
+                    d4_pos,
                     values,
                     self._alpha_bra,
                     f"source {src_rank} alpha doubles",
                     seed=src_rank,
                 )
             )
+
         if view["d_alpha4_sell_j"] is not None:
+            if host_alpha is not None and host_alpha.doubles_sell is not None:
+                d4_off = host_alpha.doubles_sell.off
+                d4_len = host_alpha.doubles_sell.length
+            else:
+                d4_off = cupy.asnumpy(view["d_alpha4_sell_off"])
+                d4_len = cupy.asnumpy(view["d_alpha4_sell_len"])
+
             values = csr_to_sell_values(
                 values,
                 ptr4,
-                cupy.asnumpy(view["d_alpha4_sell_off"]),
-                cupy.asnumpy(view["d_alpha4_sell_len"]),
+                d4_off,
+                d4_len,
             )
         if values.size:
             self._arm_caches[("aaaa", src_rank)] = cupy.asarray(values)
 
-    def _fill_beta_arms(self, src_rank, view, bb_t, payload, keep) -> None:
+    def _fill_beta_arms(
+        self, src_rank, view, bb_t, payload, keep, session=None, host_src=None
+    ) -> None:
 
         import cupy  # noqa: PLC0415
 
-        ptr, ptr4, edges = self._edge_values(1, view, "beta")
-        columns = cupy.asnumpy(view["d_beta2_j"])
+        if host_src is None:
+            host_beta = None
+        else:
+            host_beta = host_src.beta
+
+        ptr, ptr4, edges = self._edge_values(1, view, "beta", session, host_beta)
+
         if int(ptr[-1]) > 0:
+            if host_beta is not None:
+                b2_p0 = host_beta.singles.positions[0]
+                b2_p1 = host_beta.singles.positions[1]
+            else:
+                b2_p0 = cupy.asnumpy(view["d_beta2_p0"])
+                b2_p1 = cupy.asnumpy(view["d_beta2_p1"])
+
             words, _pairs, signs = bb_words(
                 ptr,
-                cupy.asnumpy(view["d_beta2_p0"]),
-                cupy.asnumpy(view["d_beta2_p1"]),
+                b2_p0,
+                b2_p1,
                 self._beta_bra,
                 self._num_beta,
             )
             self._check_host_signs(src_rank, edges, signs)
+
             if self._wide_sign_check:
+                if host_beta is not None:
+                    columns = host_beta.singles.j
+                else:
+                    columns = cupy.asnumpy(view["d_beta2_j"])
+
                 self._raise_on_sign_error(
                     beta_word_sign_error(
                         sorted_beta_graph(
                             ptr,
                             columns,
-                            cupy.asnumpy(view["d_beta2_p0"]),
-                            cupy.asnumpy(view["d_beta2_p1"]),
+                            b2_p0,
+                            b2_p1,
                             self._beta_bra,
                             self._num_beta,
                             int(columns.max()) + 1,
@@ -2786,10 +3035,15 @@ class TileGPUResidentHamiltonian(LinearOperator):
             )
         values = edges["double_values"]
         if self._wide_sign_check:
+            if host_beta is not None:
+                b4_pos = list(host_beta.doubles.positions)
+            else:
+                b4_pos = [cupy.asnumpy(view[f"d_beta4_p{k}"]) for k in range(4)]
+
             self._raise_on_sign_error(
                 double_sign_error(
                     ptr4,
-                    [cupy.asnumpy(view[f"d_beta4_p{k}"]) for k in range(4)],
+                    b4_pos,
                     values,
                     self._beta_bra,
                     f"source {src_rank} beta doubles",
@@ -2859,7 +3113,15 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 raise ValueError(
                     "the clique aabb arm requires packed self-alpha SELL tables"
                 )
-            host_tables = [cupy.asnumpy(t) for t in tables]
+            if (
+                self._host_tile_tables is not None
+                and self._host_tile_tables.sources[self._rank].alpha.singles_sell
+                is not None
+            ):
+                hsell = self._host_tile_tables.sources[self._rank].alpha.singles_sell
+                host_tables = [hsell.off, hsell.length, hsell.pack]
+            else:
+                host_tables = [cupy.asnumpy(t) for t in tables]
             kind = getattr(self, "_aabb_parent_kind", "union")
             kinds = ("union", "intersection") if kind == "auto" else (kind,)
             plans = parent_plans(
@@ -2908,7 +3170,12 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 if len(graph["words"]):
                     _, tasks = full_source_plan(graph, self._n_a_local)
                     host.update(beta_words=graph["words"], tasks=tasks)
-                compact_g = cupy.asnumpy(self._d_aabb_g).reshape(
+                if self._host_aabb_g is not None:
+                    aabb_g_host = self._host_aabb_g
+                else:
+                    aabb_g_host = cupy.asnumpy(self._d_aabb_g)
+
+                compact_g = aabb_g_host.reshape(
                     self._num_beta * (self._num_beta - 1) // 2,
                     self._num_alpha * (self._num_alpha - 1) // 2,
                 )
@@ -2921,6 +3188,11 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 self._aabb_parent_bytes = sum(int(a.nbytes) for a in device.values())
                 self._aabb_parent_plan = dict(
                     device=device, stats=stats, n_beta_edges=len(graph["words"])
+                )
+                self._aabb_parent_plan_raw_residual = (
+                    plan["residual_off"],
+                    plan["residual_lengths"],
+                    plan["residual_pack"],
                 )
                 bucket_ids, bucket_start = clique_size_buckets(plan["parent_ptr"])
                 d_bucket_ids = to_device(bucket_ids, dtype=np.int32)
@@ -3195,58 +3467,129 @@ class TileGPUResidentHamiltonian(LinearOperator):
         stats = dict(kind="-", selected_edges=0, original_edges=len(graph["words"]))
         n_cliques = 0
         if sources and len(graph["words"]) and self._n_a_local:
-            bplan = beta_clique_plan(
-                self._beta_bra,
-                graph,
-                self._num_beta,
-                self._aabb_parent_min,
-                kind=getattr(self, "_aabb_parent_kind", "union"),
+            raw_res = getattr(self, "_aabb_parent_plan_raw_residual", None)
+            can_share_parent = (
+                self._aabb_parent_plan is not None
+                and raw_res is not None
+                and self._num_beta == self._num_alpha
+                and np.array_equal(self._beta_bra, self._alpha_bra)
+                and self._flip_masks["beta2"] == self._flip_masks["alpha2"]
+                and len(graph["words"])
+                == self._aabb_parent_plan["stats"]["original_edges"]
             )
-            stats = bplan["stats"]
-            n_cliques = int(len(bplan["vptr"]) - 1)
+            if self._host_aabb_g is not None:
+                aabb_g_host = self._host_aabb_g
+            else:
+                aabb_g_host = cupy.asnumpy(self._d_aabb_g)
+
+            compact_g = aabb_g_host.reshape(
+                self._num_beta * (self._num_beta - 1) // 2,
+                self._num_alpha * (self._num_alpha - 1) // 2,
+            )
+
+            if can_share_parent:
+                from .aabb_cliques import _tasks_from_rows
+                from .aabb_parents import unpack_sell
+
+                stats = self._aabb_parent_plan["stats"]
+                n_cliques = int(stats["parents"])
+
+                if n_cliques > 0:
+                    p_dev = self._aabb_parent_plan["device"]
+                    device = {
+                        k: p_dev[k] for k in ("parent_ptr", "members", "masks", "ids")
+                    }
+                    new_bytes = 0
+
+                    if np.array_equal(compact_g, compact_g.T):
+                        device["orbital_g"] = p_dev["orbital_g"]
+                    else:
+                        og = orbital_g(
+                            np.ascontiguousarray(compact_g.T), self._num_beta
+                        )
+                        device["orbital_g"] = to_device(og, dtype=og.dtype)
+                        new_bytes += int(device["orbital_g"].nbytes)
+
+                    rrows, rwords = unpack_sell(*raw_res)
+                    vres_words = np.ascontiguousarray(rwords, dtype=np.uint64)
+
+                    if len(vres_words):
+                        vres_tasks = np.ascontiguousarray(
+                            _tasks_from_rows(rrows, self._n_b_local), dtype=np.int32
+                        )
+                        device["beta_words"] = to_device(vres_words, dtype=np.uint64)
+                        device["tasks"] = to_device(vres_tasks, dtype=np.int32)
+                        new_bytes += int(device["beta_words"].nbytes) + int(
+                            device["tasks"].nbytes
+                        )
+
+                    self._aabb_remote_alpha_bytes += new_bytes
+                    self._aabb_remote_alpha_shared = {
+                        "device": device,
+                        "nparents": n_cliques,
+                        "n_vres": len(vres_words),
+                    }
+                    sb = self._aabb_parent_plan["clique_size_buckets"]
+                    self._aabb_remote_alpha_shared["clique_bucket_ids"] = sb["ids"]
+                    self._aabb_remote_alpha_shared["clique_bucket_start"] = list(
+                        sb["start"]
+                    )
+            else:
+                bplan = beta_clique_plan(
+                    self._beta_bra,
+                    graph,
+                    self._num_beta,
+                    self._aabb_parent_min,
+                    kind=getattr(self, "_aabb_parent_kind", "union"),
+                )
+                stats = bplan["stats"]
+                n_cliques = int(len(bplan["vptr"]) - 1)
+
+                if n_cliques > 0:
+                    masks, ids = parent_masks(
+                        {"parent_ptr": bplan["vptr"], "members": bplan["vmembers"]},
+                        words=self._key_words[1],
+                    )
+                    host = {
+                        "parent_ptr": bplan["vptr"],
+                        "members": bplan["vmembers"],
+                        "masks": masks,
+                        "ids": ids,
+                        "orbital_g": orbital_g(
+                            np.ascontiguousarray(compact_g.T), self._num_beta
+                        ),
+                        "beta_words": np.ascontiguousarray(
+                            bplan["vres_words"], dtype=np.uint64
+                        ),
+                        "tasks": np.ascontiguousarray(
+                            bplan["vres_tasks"], dtype=np.int32
+                        ),
+                    }
+
+                    if not len(host["beta_words"]):
+                        del host["beta_words"], host["tasks"]
+
+                    device = {
+                        key: to_device(value, dtype=value.dtype)
+                        for key, value in host.items()
+                    }
+                    self._aabb_remote_alpha_bytes += sum(
+                        int(a.nbytes) for a in device.values()
+                    )
+                    self._aabb_remote_alpha_shared = {
+                        "device": device,
+                        "nparents": n_cliques,
+                        "n_vres": len(bplan["vres_words"]),
+                    }
+                    bucket_ids, bucket_start = clique_size_buckets(bplan["vptr"])
+                    d_bids = to_device(bucket_ids, dtype=np.int32)
+                    self._aabb_remote_alpha_bytes += int(d_bids.nbytes)
+                    self._aabb_remote_alpha_shared["clique_bucket_ids"] = d_bids
+                    self._aabb_remote_alpha_shared["clique_bucket_start"] = [
+                        int(x) for x in bucket_start
+                    ]
+
             if n_cliques > 0:
-                masks, ids = parent_masks(
-                    dict(parent_ptr=bplan["vptr"], members=bplan["vmembers"]),
-                    words=self._key_words[1],
-                )
-                compact_g = cupy.asnumpy(self._d_aabb_g).reshape(
-                    self._num_beta * (self._num_beta - 1) // 2,
-                    self._num_alpha * (self._num_alpha - 1) // 2,
-                )
-                host = dict(
-                    parent_ptr=bplan["vptr"],
-                    members=bplan["vmembers"],
-                    masks=masks,
-                    ids=ids,
-                    orbital_g=orbital_g(
-                        np.ascontiguousarray(compact_g.T), self._num_beta
-                    ),
-                    beta_words=np.ascontiguousarray(
-                        bplan["vres_words"], dtype=np.uint64
-                    ),
-                    tasks=np.ascontiguousarray(bplan["vres_tasks"], dtype=np.int32),
-                )
-                if not len(host["beta_words"]):
-                    del host["beta_words"], host["tasks"]
-                device = {
-                    key: to_device(value, dtype=value.dtype)
-                    for key, value in host.items()
-                }
-                self._aabb_remote_alpha_bytes += sum(
-                    int(a.nbytes) for a in device.values()
-                )
-                self._aabb_remote_alpha_shared = dict(
-                    device=device,
-                    nparents=n_cliques,
-                    n_vres=int(len(bplan["vres_words"])),
-                )
-                bucket_ids, bucket_start = clique_size_buckets(bplan["vptr"])
-                d_bids = to_device(bucket_ids, dtype=np.int32)
-                self._aabb_remote_alpha_bytes += int(d_bids.nbytes)
-                self._aabb_remote_alpha_shared["clique_bucket_ids"] = d_bids
-                self._aabb_remote_alpha_shared["clique_bucket_start"] = [
-                    int(x) for x in bucket_start
-                ]
                 for src in sources:
                     view = self._tile_tables.sources[src].launch_view
                     tables = [
@@ -3259,7 +3602,15 @@ class TileGPUResidentHamiltonian(LinearOperator):
                     ]
                     if any(t is None for t in tables):
                         continue
-                    host_tables = [cupy.asnumpy(t) for t in tables]
+                    if (
+                        self._host_tile_tables is not None
+                        and self._host_tile_tables.sources[src].alpha.singles_sell
+                        is not None
+                    ):
+                        hsell = self._host_tile_tables.sources[src].alpha.singles_sell
+                        host_tables = [hsell.off, hsell.length, hsell.pack]
+                    else:
+                        host_tables = [cupy.asnumpy(t) for t in tables]
                     words, tasks = alpha_task_words(*host_tables, self._n_a_local)
                     if not len(words):
                         continue
@@ -3314,6 +3665,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
                     self._aabb_remote_alpha_plans[src] = dict(
                         device=src_device, grouped_edges=source_grouped_edges
                     )
+        self._aabb_parent_plan_raw_residual = None
         cupy.cuda.get_current_stream().synchronize()
         elapsed = time.perf_counter() - started
         self._construction_timing["aabb_remote_alpha_setup"] = elapsed
@@ -3344,9 +3696,12 @@ class TileGPUResidentHamiltonian(LinearOperator):
                     "same-alpha remote source has inconsistent alpha bounds"
                 )
             if cb not in by_coord:
-                view = self._tile_tables.sources[src].launch_view
-                graph = sorted_beta_graph(
-                    *(
+                if self._host_tile_tables is not None:
+                    hs = self._host_tile_tables.sources[src].beta.singles
+                    b2_arrays = (hs.ptr, hs.j, hs.positions[0], hs.positions[1])
+                else:
+                    view = self._tile_tables.sources[src].launch_view
+                    b2_arrays = tuple(
                         cupy.asnumpy(view[k])
                         for k in (
                             "d_beta2_ptr",
@@ -3354,7 +3709,9 @@ class TileGPUResidentHamiltonian(LinearOperator):
                             "d_beta2_p0",
                             "d_beta2_p1",
                         )
-                    ),
+                    )
+                graph = sorted_beta_graph(
+                    *b2_arrays,
                     self._beta_bra,
                     self._num_beta,
                     b1 - b0,
@@ -3658,6 +4015,29 @@ class TileGPUResidentHamiltonian(LinearOperator):
             ),
         )
 
+    def _get_shared_arm_scratch(self, min_doubles: int):
+
+        import cupy
+
+        budget = self._xterm_scratch_bytes // 8
+
+        if self._aaaa_class_enabled:
+            aaaa_need = self._aaaa_class_slab * (
+                int(self._n_a_peer_max) + int(self._n_a_local)
+            )
+        else:
+            aaaa_need = 0
+
+        target = max(int(min_doubles), int(budget), int(aaaa_need), 1)
+
+        if (
+            self._shared_arm_scratch is None
+            or int(self._shared_arm_scratch.size) < target
+        ):
+            self._shared_arm_scratch = cupy.empty(target, dtype=cupy.float64)
+
+        return self._shared_arm_scratch
+
     def _xterm_buffers(self, doubles):
 
         import cupy  # noqa: PLC0415
@@ -3667,7 +4047,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         budget = self._xterm_scratch_bytes // 8
         if budget and doubles <= budget:
             if self._xterm_scratch is None:
-                self._xterm_scratch = cupy.empty(budget, dtype=cupy.float64)
+                self._xterm_scratch = self._get_shared_arm_scratch(budget)[:budget]
             return self._xterm_scratch, self._xterm_flag
         return cupy.empty(max(int(doubles), 1), dtype=cupy.float64), self._xterm_flag
 
@@ -3727,6 +4107,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
                             self._xterm_scratch_bytes,
                             self._alpha_bra,
                             int(self._num_alpha),
+                            rsl_cache=self._aabb_lbg_rsl_cache,
                         )
                         state = (plan, *self._xterm_buffers(plan.scratch_doubles))
                     self._logger.debug(
@@ -3931,6 +4312,16 @@ class TileGPUResidentHamiltonian(LinearOperator):
         )
         bbbb_class = self._beta_double_class(src_rank, view, caches, same_alpha)
         aaaa_class = self._alpha_double_class(src_rank, view, caches, same_beta)
+
+        if self._host_arms:
+            if bbbb_class is not None:
+                self._arm_caches.pop(("bbbb", src_rank), None)
+                caches["bbbb"] = None
+
+            if aaaa_class is not None:
+                self._arm_caches.pop(("aaaa", src_rank), None)
+                caches["aaaa"] = None
+
         if (self._bbbb_class_enabled and same_alpha and built[0]) or (
             self._aaaa_class_enabled and same_beta and built[1]
         ):
@@ -4127,7 +4518,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
 
         started = time.perf_counter()
         self._compute_stream.synchronize()
-        a0_peer, a1_peer, _, _, _, _ = self._rank_tiles[src_rank]
+        a0_peer, a1_peer, b0_peer, b1_peer, _, _ = self._rank_tiles[src_rank]
+        shared_from_bbbb = False
         with self._compute_stream:
             ptr = view["d_alpha4_ptr"][: self._n_a_local + 1].astype(cupy.int64)
             nnz = int(ptr[-1])
@@ -4148,51 +4540,84 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 + rows % SELL_SLICE_ROWS
             )
             values = cache[slot]
-            tables = double_class_tables(
-                ptr,
-                view["d_alpha4_j"],
-                values,
-                self._d_alpha_uniq[self._a0 : self._a0 + self._n_a_local],
-                self._d_alpha_uniq[a0_peer:a1_peer],
-                self._aaaa_class_min,
-                xp=cupy,
-            )
-            if tables.stats["tiles"] == 0:
-                form = None
-            else:
-                residual = leftover = None
-                if tables.stats["residual_edges"] > 0 and self._aaaa_leftover_xt:
-                    leftover = (
-                        tables.residual_offsets,
-                        tables.residual_columns,
-                        tables.residual_values,
+            bbbb_form = self._bbbb_class_state.get(src_rank)
+            bbbb_cache = caches.get("bbbb")
+            can_share_bbbb = (
+                bbbb_form is not None
+                and bbbb_cache is not None
+                and self._aaaa_class_min == self._bbbb_class_min
+                and self._n_a_local == self._n_b_local
+                and int(a1_peer - a0_peer) == int(b1_peer - b0_peer)
+                and np.array_equal(self._alpha_bra, self._beta_bra)
+                and np.array_equal(
+                    self._alpha_uniq[a0_peer:a1_peer],
+                    self._beta_uniq[b0_peer:b1_peer],
+                )
+                and (
+                    (
+                        view.get("d_beta4_ptr") is not None
+                        and view.get("d_beta4_j") is not None
+                        and int(view["d_alpha4_ptr"].data.ptr)
+                        == int(view["d_beta4_ptr"].data.ptr)
+                        and int(view["d_alpha4_j"].data.ptr)
+                        == int(view["d_beta4_j"].data.ptr)
                     )
+                    or (
+                        view.get("d_beta4_ptr") is not None
+                        and view.get("d_beta4_j") is not None
+                        and view["d_alpha4_ptr"].shape == view["d_beta4_ptr"].shape
+                        and view["d_alpha4_j"].shape == view["d_beta4_j"].shape
+                        and bool(
+                            cupy.array_equal(view["d_alpha4_ptr"], view["d_beta4_ptr"])
+                        )
+                        and bool(
+                            cupy.array_equal(view["d_alpha4_j"], view["d_beta4_j"])
+                        )
+                    )
+                )
+                and values.shape == bbbb_cache.shape
+                and bool(cupy.array_equal(values, bbbb_cache))
+            )
+            if can_share_bbbb:
+                shared_from_bbbb = True
+                residual = leftover = None
+                has_res = bbbb_form.residual_values is not None
+
+                if has_res and self._aaaa_leftover_xt:
+                    leftover = (
+                        bbbb_form.residual_offsets,
+                        bbbb_form.residual_columns,
+                        bbbb_form.residual_values,
+                    )
+
                     if self._aaaa_slab_identity is None:
                         self._aaaa_slab_identity = cupy.arange(
                             self._aaaa_class_slab, dtype=cupy.int32
                         )
-                elif tables.stats["residual_edges"] > 0:
+                elif has_res:
                     residual = sell_from_csr(
-                        tables.residual_offsets,
-                        tables.residual_columns,
-                        tables.residual_values,
+                        bbbb_form.residual_offsets,
+                        bbbb_form.residual_columns,
+                        bbbb_form.residual_values,
                         xp=cupy,
                         slice_rows=SELL_SLICE_ROWS,
                     )
+
                 if self._aaaa_class_scratch is None:
                     slab = self._aaaa_class_slab
-                    self._aaaa_class_scratch = (
-                        cupy.empty(slab * int(self._n_a_peer_max), dtype=cupy.float64),
-                        cupy.empty(slab * int(self._n_a_local), dtype=cupy.float64),
-                    )
+                    n_xt = slab * int(self._n_a_peer_max)
+                    n_yt = slab * int(self._n_a_local)
+                    buf = self._get_shared_arm_scratch(n_xt + n_yt)
+                    self._aaaa_class_scratch = (buf[:n_xt], buf[n_xt : n_xt + n_yt])
+
                 classes = BetaDoubleClass(
-                    blocks=tables.blocks,
-                    block_offsets=tables.block_offsets,
-                    tile_info=tables.tile_info,
-                    row_members=tables.row_members,
-                    col_members=tables.col_members,
-                    nonfinite=cupy.zeros(1, dtype=cupy.int32),
-                    num_tiles=int(tables.stats["tiles"]),
+                    blocks=bbbb_form.blocks,
+                    block_offsets=bbbb_form.block_offsets,
+                    tile_info=bbbb_form.tile_info,
+                    row_members=bbbb_form.row_members,
+                    col_members=bbbb_form.col_members,
+                    nonfinite=bbbb_form.nonfinite,
+                    num_tiles=int(bbbb_form.num_tiles),
                     alpha_group=self._bbbb_class_alpha_group,
                     residual_offsets=None,
                     residual_columns=None,
@@ -4208,43 +4633,135 @@ class TileGPUResidentHamiltonian(LinearOperator):
                     leftover=leftover,
                     slab_identity=self._aaaa_slab_identity,
                 )
+
+                if has_res:
+                    residual_edges = int(bbbb_form.residual_values.size)
+                else:
+                    residual_edges = 0
+
+                stats = {
+                    "classes": 0,
+                    "tiles": int(bbbb_form.num_tiles),
+                    "class_edges": 0,
+                    "residual_edges": residual_edges,
+                    "fill": 0.0,
+                }
+
+                if residual is None:
+                    nbytes = 0
+                else:
+                    nbytes = sum(int(a.nbytes) for a in residual)
+            else:
+                tables = double_class_tables(
+                    ptr,
+                    view["d_alpha4_j"],
+                    values,
+                    self._d_alpha_uniq[self._a0 : self._a0 + self._n_a_local],
+                    self._d_alpha_uniq[a0_peer:a1_peer],
+                    self._aaaa_class_min,
+                    xp=cupy,
+                )
+                stats = tables.stats
+
+                if tables.stats["tiles"] == 0:
+                    form = None
+                    nbytes = 0
+                else:
+                    residual = leftover = None
+
+                    if tables.stats["residual_edges"] > 0 and self._aaaa_leftover_xt:
+                        leftover = (
+                            tables.residual_offsets,
+                            tables.residual_columns,
+                            tables.residual_values,
+                        )
+
+                        if self._aaaa_slab_identity is None:
+                            self._aaaa_slab_identity = cupy.arange(
+                                self._aaaa_class_slab, dtype=cupy.int32
+                            )
+                    elif tables.stats["residual_edges"] > 0:
+                        residual = sell_from_csr(
+                            tables.residual_offsets,
+                            tables.residual_columns,
+                            tables.residual_values,
+                            xp=cupy,
+                            slice_rows=SELL_SLICE_ROWS,
+                        )
+
+                    if self._aaaa_class_scratch is None:
+                        slab = self._aaaa_class_slab
+                        n_xt = slab * int(self._n_a_peer_max)
+                        n_yt = slab * int(self._n_a_local)
+                        buf = self._get_shared_arm_scratch(n_xt + n_yt)
+                        self._aaaa_class_scratch = (
+                            buf[:n_xt],
+                            buf[n_xt : n_xt + n_yt],
+                        )
+
+                    classes = BetaDoubleClass(
+                        blocks=tables.blocks,
+                        block_offsets=tables.block_offsets,
+                        tile_info=tables.tile_info,
+                        row_members=tables.row_members,
+                        col_members=tables.col_members,
+                        nonfinite=cupy.zeros(1, dtype=cupy.int32),
+                        num_tiles=int(tables.stats["tiles"]),
+                        alpha_group=self._bbbb_class_alpha_group,
+                        residual_offsets=None,
+                        residual_columns=None,
+                        residual_values=None,
+                    )
+                    form = AlphaDoubleClass(
+                        classes=classes,
+                        xt=self._aaaa_class_scratch[0],
+                        yt=self._aaaa_class_scratch[1],
+                        slab=self._aaaa_class_slab,
+                        n_alpha_src=int(a1_peer - a0_peer),
+                        residual=residual,
+                        leftover=leftover,
+                        slab_identity=self._aaaa_slab_identity,
+                    )
+                    nbytes = sum(
+                        int(a.nbytes)
+                        for a in (
+                            tables.blocks,
+                            tables.block_offsets,
+                            tables.tile_info,
+                            tables.row_members,
+                            tables.col_members,
+                        )
+                    )
+
+                    if form.residual is not None:
+                        nbytes += sum(int(a.nbytes) for a in form.residual)
+
+                    if form.leftover is not None:
+                        nbytes += sum(int(a.nbytes) for a in form.leftover)
+
         self._compute_stream.synchronize()
         self._aaaa_class_state[src_rank] = form
-        stats = tables.stats
-        nbytes = (
-            0
-            if form is None
-            else sum(
-                int(a.nbytes)
-                for a in (
-                    tables.blocks,
-                    tables.block_offsets,
-                    tables.tile_info,
-                    tables.row_members,
-                    tables.col_members,
-                )
-            )
-            + (
-                0
-                if form.residual is None
-                else sum(int(a.nbytes) for a in form.residual)
-            )
-            + (
-                0
-                if form is None or form.leftover is None
-                else sum(int(a.nbytes) for a in form.leftover)
-            )
-        )
-        scratch = (
-            0
-            if self._aaaa_class_scratch is None
-            else sum(int(a.nbytes) for a in self._aaaa_class_scratch)
-        )
+
+        if self._aaaa_class_scratch is None:
+            scratch = 0
+        else:
+            scratch = sum(int(a.nbytes) for a in self._aaaa_class_scratch)
+
+        if shared_from_bbbb:
+            shared_tag = " (shared_bbbb)"
+        else:
+            shared_tag = ""
+
+        if form is None:
+            kept_tag = " (SELL arm kept)"
+        else:
+            kept_tag = ""
+
         self._logger.debug(
             f"Alpha double class setup: rank={self._rank} src={src_rank} classes={stats['classes']} tiles={stats['tiles']} "
             f"class_edges={stats['class_edges']} residual_edges={stats['residual_edges']} fill={stats['fill']:.3f} "
             f"bytes={nbytes / 2**20:.1f} MiB scratch={scratch / 2**20:.1f} MiB"
-            f"{' (SELL arm kept)' if form is None else ''} setup={time.perf_counter() - started:.3f}s"
+            f"{shared_tag}{kept_tag} setup={time.perf_counter() - started:.3f}s"
         )
         return form
 
