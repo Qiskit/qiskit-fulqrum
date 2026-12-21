@@ -16,6 +16,7 @@
 
 cimport openmp
 from libc.stdint cimport int8_t, int64_t, uint8_t, uint32_t, uint64_t
+from libc.string cimport memcpy
 from libcpp cimport bool
 from libcpp.vector cimport vector
 from libcpp.memory cimport unique_ptr
@@ -84,6 +85,52 @@ cdef extern from "../../core/src/tile_connections.hpp":
                           double* double_values) except +
     vector[T] tile_cross_sector_table "build_cross_sector_table"[T](const OperatorTables& tables,
                                                                     const PairCounts& num_pairs) except +
+    void build_tile_pair_table_into(const OperatorTables& tables,
+                                    const HalfKeyView& store,
+                                    const TileSectorGroupIndex& groups,
+                                    int sector,
+                                    const PairCounts& num_pairs,
+                                    size_t other_begin,
+                                    size_t other_end,
+                                    size_t orbitals,
+                                    bool transpose,
+                                    double* out,
+                                    double* out_largest,
+                                    double* out_asymmetry) nogil except +
+    bool extract_linear_pair_table(const OperatorTables& tables,
+                                   const HalfKeyView& store,
+                                   const TileSectorGroupIndex& groups,
+                                   int sector,
+                                   const PairCounts& num_pairs,
+                                   size_t orbitals,
+                                   size_t other_orbitals,
+                                   double* c0_0,
+                                   double* w_0,
+                                   double* c0_1,
+                                   double* w_1) nogil except +
+    void build_aabb_coefficients_into(const OperatorTables& tables,
+                                      size_t num_alpha,
+                                      size_t num_beta,
+                                      double* out) nogil except +
+    void tile_edge_values_split(const OperatorTables& tables,
+                                const HalfKeyView& store,
+                                const TileSectorGroupIndex& groups,
+                                int sector,
+                                const PairCounts& num_pairs,
+                                size_t bra_begin,
+                                size_t num_bra,
+                                const int64_t* single_offsets,
+                                const uint8_t* s_p0,
+                                const uint8_t* s_p1,
+                                const int64_t* double_offsets,
+                                const uint8_t* d_p0,
+                                const uint8_t* d_p1,
+                                const uint8_t* d_p2,
+                                const uint8_t* d_p3,
+                                double* single_values,
+                                int8_t* own_signs,
+                                int8_t* jw_signs,
+                                double* double_values) nogil except +
 
 
 cdef extern from "../kernels/formats/sell.hpp" namespace "fq::sell":
@@ -175,23 +222,42 @@ def tile_input_error(FulqrumSpMV spmv, int num_alpha_qubits, alpha_strings, beta
             return f"sector {sector} has more than {MAX_DIRECTED_PAIRS // 2} orbital pairs"
         if not 1 <= store.half_words(sector) <= MAX_TILE_WORDS:
             return f"sector {sector} is wider than {64 * MAX_TILE_WORDS} qubits"
+    cdef const uint64_t[::1] str_view
+    cdef bool mismatch
+
     for sector, strings in enumerate((alpha_strings, beta_strings)):
-        strings = np.asarray(strings, dtype=np.uint64)
+        strings = np.ascontiguousarray(strings, dtype=np.uint64)
         words = store.half_words(sector)
         count = strings.size // words
+
         if store.num_half_keys(sector) != count or (
             words > 1 and strings.shape != (count, words)
         ):
-            return f"sector {sector} has {store.num_half_keys(sector)} strings in the subspace, not {count}"
-        keys = np.empty(count * words, dtype=np.uint64)
+            return (
+                f"sector {sector} has {store.num_half_keys(sector)} "
+                f"strings in the subspace, not {count}"
+            )
+
+        str_view = strings.reshape(-1)
+        mismatch = False
+
         for index in range(count):
             key = store.half_key(sector, index)
+
             for word in range(words):
-                keys[index * words + word] = key[word]
-        if words > 1:
-            keys = keys.reshape(count, words)
-        if not np.array_equal(keys, strings):
-            return f"the sector {sector} strings of the subspace differ from the GPU strings"
+                if str_view[index * words + word] != <uint64_t>key[word]:
+                    mismatch = True
+                    break
+
+            if mismatch:
+                break
+
+        if mismatch:
+            return (
+                f"the sector {sector} strings of the subspace differ "
+                "from the GPU strings"
+            )
+
     return None
 
 
@@ -317,6 +383,290 @@ def cross_sector_table(FulqrumSpMV spmv):
     return np.asarray(_doubles(table)).reshape(2 * pairs[1], 4 * pairs[0])
 
 
+def fast_aabb_coefficients(FulqrumSpMV spmv, size_t num_alpha, size_t num_beta):
+    cdef size_t alpha_pairs = 0
+    cdef size_t beta_pairs = 0
+
+    if num_alpha > 1:
+        alpha_pairs = num_alpha * (num_alpha - 1) // 2
+
+    if num_beta > 1:
+        beta_pairs = num_beta * (num_beta - 1) // 2
+
+    out = np.empty(beta_pairs * alpha_pairs, dtype=np.float64)
+
+    if beta_pairs == 0 or alpha_pairs == 0:
+        return out
+
+    cdef double[::1] view = out
+    build_aabb_coefficients_into(tables_of(spmv)[0], num_alpha, num_beta, &view[0])
+    return out
+
+
+cdef class TileTableSession:
+    cdef FulqrumSpMV spmv
+    cdef const OperatorTables* tables
+    cdef unique_ptr[HalfKeyView] owned_store
+    cdef HalfKeyView* store
+    cdef PairCounts pairs
+    cdef TileSectorGroupIndex groups
+
+    def __cinit__(self, FulqrumSpMV spmv):
+        self.spmv = spmv
+        self.tables = tables_of(spmv)
+        self.owned_store = unique_ptr[HalfKeyView](
+            new HalfKeyView(spmv.subspace.subspace)
+        )
+        self.store = self.owned_store.get()
+        validate_tile(spmv, self.store, 0)
+        self.pairs = pairs_of(spmv)
+        self.groups = tile_index_groups(self.tables[0], self.pairs)
+
+    def pair_table(
+        self,
+        int sector,
+        size_t other_begin,
+        size_t other_end,
+        size_t orbitals,
+        double tolerance,
+        bool transpose=False,
+        int threads=0,
+    ):
+        if sector not in (0, 1):
+            raise ValueError("sector must be 0 or 1")
+
+        if other_begin > other_end or other_end > self.store.num_half_keys(1 - sector):
+            raise ValueError("Invalid other-sector string range")
+
+        cdef size_t n_rows = other_end - other_begin
+        cdef size_t n_pairs = self.pairs[sector]
+
+        if transpose:
+            shape = (n_pairs, n_rows)
+        else:
+            shape = (n_rows, n_pairs)
+
+        if n_rows == 0 or n_pairs == 0:
+            return np.zeros(shape, dtype=np.float64)
+
+        out = np.empty(shape, dtype=np.float64)
+        cdef double[::1] flat = out.reshape(-1)
+        cdef double largest = 0.0
+        cdef double asymmetry = 0.0
+        cdef int previous = openmp.omp_get_max_threads()
+
+        if threads > 0:
+            openmp.omp_set_num_threads(threads)
+
+        try:
+            with nogil:
+                build_tile_pair_table_into(
+                    self.tables[0],
+                    deref(self.store),
+                    self.groups,
+                    sector,
+                    self.pairs,
+                    other_begin,
+                    other_end,
+                    orbitals,
+                    transpose,
+                    &flat[0],
+                    &largest,
+                    &asymmetry,
+                )
+        finally:
+            openmp.omp_set_num_threads(previous)
+
+        if asymmetry > tolerance * max(largest, 1.0):
+            raise ValueError(
+                "a same-sector cross factor depends on the excitation direction"
+            )
+
+        return out
+
+    def linear_pair_table_weights(
+        self,
+        int sector,
+        size_t orbitals,
+        size_t other_orbitals,
+    ):
+        if sector not in (0, 1):
+            raise ValueError("sector must be 0 or 1")
+
+        cdef size_t n_pairs = self.pairs[sector]
+        c0_0 = np.zeros(n_pairs, dtype=np.float64)
+        c0_1 = np.zeros(n_pairs, dtype=np.float64)
+        w_0 = np.zeros((other_orbitals, n_pairs), dtype=np.float64)
+        w_1 = np.zeros((other_orbitals, n_pairs), dtype=np.float64)
+
+        if n_pairs == 0:
+            return c0_0, w_0, c0_1, w_1
+
+        cdef double[::1] c0_0_v = c0_0
+        cdef double[::1] c0_1_v = c0_1
+        cdef double* w0_ptr = <double*>0
+        cdef double* w1_ptr = <double*>0
+        cdef double[::1] w0_flat
+        cdef double[::1] w1_flat
+
+        if other_orbitals > 0:
+            w0_flat = w_0.reshape(-1)
+            w1_flat = w_1.reshape(-1)
+            w0_ptr = &w0_flat[0]
+            w1_ptr = &w1_flat[0]
+
+        cdef bool ok
+
+        with nogil:
+            ok = extract_linear_pair_table(
+                self.tables[0],
+                deref(self.store),
+                self.groups,
+                sector,
+                self.pairs,
+                orbitals,
+                other_orbitals,
+                &c0_0_v[0],
+                w0_ptr,
+                &c0_1_v[0],
+                w1_ptr,
+            )
+
+        if not ok:
+            return None
+
+        return c0_0, w_0, c0_1, w_1
+
+    def edge_values_split(
+        self,
+        int sector,
+        size_t bra_begin,
+        single_offsets,
+        s_p0,
+        s_p1,
+        double_offsets,
+        d_p0,
+        d_p1,
+        d_p2,
+        d_p3,
+        int threads=0,
+    ):
+        if sector not in (0, 1):
+            raise ValueError("sector must be 0 or 1")
+
+        cdef int64_t[::1] offsets2 = np.ascontiguousarray(
+            single_offsets, dtype=np.int64
+        )
+        cdef int64_t[::1] offsets4 = np.ascontiguousarray(
+            double_offsets, dtype=np.int64
+        )
+        cdef size_t num_bra = offsets2.shape[0] - 1
+
+        if (
+            offsets4.shape[0] != offsets2.shape[0]
+            or offsets2[0] != 0
+            or offsets4[0] != 0
+        ):
+            raise ValueError(
+                "The single and double offsets must describe the same bra strings"
+            )
+
+        cdef size_t num_singles = offsets2[num_bra]
+        cdef size_t num_doubles = offsets4[num_bra]
+        cdef uint8_t[::1] sp0_v = np.ascontiguousarray(s_p0, dtype=np.uint8)
+        cdef uint8_t[::1] sp1_v = np.ascontiguousarray(s_p1, dtype=np.uint8)
+        cdef uint8_t[::1] dp0_v = np.ascontiguousarray(d_p0, dtype=np.uint8)
+        cdef uint8_t[::1] dp1_v = np.ascontiguousarray(d_p1, dtype=np.uint8)
+        cdef uint8_t[::1] dp2_v = np.ascontiguousarray(d_p2, dtype=np.uint8)
+        cdef uint8_t[::1] dp3_v = np.ascontiguousarray(d_p3, dtype=np.uint8)
+
+        if sp0_v.shape[0] < num_singles or sp1_v.shape[0] < num_singles:
+            raise ValueError("Single flip positions shorter than offsets")
+
+        if (
+            dp0_v.shape[0] < num_doubles
+            or dp1_v.shape[0] < num_doubles
+            or dp2_v.shape[0] < num_doubles
+            or dp3_v.shape[0] < num_doubles
+        ):
+            raise ValueError("Double flip positions shorter than offsets")
+
+        single_values = np.empty(num_singles, dtype=np.float64)
+        own_signs = np.empty(num_singles, dtype=np.int8)
+        jw_signs = np.empty(num_singles, dtype=np.int8)
+        double_values = np.empty(num_doubles, dtype=np.float64)
+        cdef double* v2_ptr = <double*>0
+        cdef int8_t* own_ptr = <int8_t*>0
+        cdef int8_t* jw_ptr = <int8_t*>0
+        cdef double* v4_ptr = <double*>0
+        cdef const uint8_t* sp0_ptr = <const uint8_t*>0
+        cdef const uint8_t* sp1_ptr = <const uint8_t*>0
+        cdef const uint8_t* dp0_ptr = <const uint8_t*>0
+        cdef const uint8_t* dp1_ptr = <const uint8_t*>0
+        cdef const uint8_t* dp2_ptr = <const uint8_t*>0
+        cdef const uint8_t* dp3_ptr = <const uint8_t*>0
+        cdef double[::1] v2_mv
+        cdef int8_t[::1] own_mv
+        cdef int8_t[::1] jw_mv
+        cdef double[::1] v4_mv
+
+        if num_singles > 0:
+            v2_mv = single_values
+            own_mv = own_signs
+            jw_mv = jw_signs
+            v2_ptr = &v2_mv[0]
+            own_ptr = &own_mv[0]
+            jw_ptr = &jw_mv[0]
+            sp0_ptr = &sp0_v[0]
+            sp1_ptr = &sp1_v[0]
+
+        if num_doubles > 0:
+            v4_mv = double_values
+            v4_ptr = &v4_mv[0]
+            dp0_ptr = &dp0_v[0]
+            dp1_ptr = &dp1_v[0]
+            dp2_ptr = &dp2_v[0]
+            dp3_ptr = &dp3_v[0]
+
+        cdef int previous = openmp.omp_get_max_threads()
+
+        if threads > 0:
+            openmp.omp_set_num_threads(threads)
+
+        try:
+            with nogil:
+                tile_edge_values_split(
+                    self.tables[0],
+                    deref(self.store),
+                    self.groups,
+                    sector,
+                    self.pairs,
+                    bra_begin,
+                    num_bra,
+                    &offsets2[0],
+                    sp0_ptr,
+                    sp1_ptr,
+                    &offsets4[0],
+                    dp0_ptr,
+                    dp1_ptr,
+                    dp2_ptr,
+                    dp3_ptr,
+                    v2_ptr,
+                    own_ptr,
+                    jw_ptr,
+                    v4_ptr,
+                )
+        finally:
+            openmp.omp_set_num_threads(previous)
+
+        return dict(
+            single_values=single_values,
+            own_signs=own_signs,
+            jw_signs=jw_signs,
+            double_values=double_values,
+        )
+
+
 def sector_pairs(FulqrumSpMV spmv):
 
     cdef PairCounts pairs = pairs_of(spmv)
@@ -341,29 +691,29 @@ cdef dict _tile_arrays(TileConnections[double]& tile):
 
 cdef object _u64(vector[uint64_t]& values):
 
-    out = np.empty(values.size(), dtype=np.uint64)
+    cdef size_t n = values.size()
+    out = np.empty(n, dtype=np.uint64)
     cdef uint64_t[::1] view = out
-    cdef size_t index
-    for index in range(values.size()):
-        view[index] = values[index]
+    if n > 0:
+        memcpy(&view[0], values.data(), n * sizeof(uint64_t))
     return out
 
 
 cdef object _u32(vector[uint32_t]& values):
 
-    out = np.empty(values.size(), dtype=np.uint32)
+    cdef size_t n = values.size()
+    out = np.empty(n, dtype=np.uint32)
     cdef uint32_t[::1] view = out
-    cdef size_t index
-    for index in range(values.size()):
-        view[index] = values[index]
+    if n > 0:
+        memcpy(&view[0], values.data(), n * sizeof(uint32_t))
     return out
 
 
 cdef object _doubles(vector[double]& values):
 
-    out = np.empty(values.size(), dtype=np.float64)
+    cdef size_t n = values.size()
+    out = np.empty(n, dtype=np.float64)
     cdef double[::1] view = out
-    cdef size_t index
-    for index in range(values.size()):
-        view[index] = values[index]
+    if n > 0:
+        memcpy(&view[0], values.data(), n * sizeof(double))
     return out

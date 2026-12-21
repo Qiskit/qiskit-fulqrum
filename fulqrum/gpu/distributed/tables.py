@@ -165,6 +165,60 @@ class TileTables:
 class TableOptions:
     num_alpha: int
     factored: bool
+    upload_positions: bool = True
+
+
+def _to_device_csr(csr: Csr, upload_positions: bool) -> Csr:
+
+    if upload_positions:
+        positions = to_device(csr.positions)
+    else:
+        positions = tuple(None for _ in csr.positions)
+
+    return Csr(to_device(csr.ptr), to_device(csr.j), positions)
+
+
+def _to_device_doubles_sell(
+    sell: DoublesSell | None, upload_positions: bool
+) -> DoublesSell | None:
+
+    if sell is None:
+        return None
+
+    if upload_positions:
+        positions = to_device(sell.positions)
+    else:
+        positions = tuple(None for _ in sell.positions)
+
+    return DoublesSell(
+        to_device(sell.off), to_device(sell.length), to_device(sell.j), positions
+    )
+
+
+def _to_device_alpha(tables: AlphaTables, upload_positions: bool) -> AlphaTables:
+
+    if upload_positions:
+        return to_device(tables)
+
+    return AlphaTables(
+        singles=_to_device_csr(tables.singles, False),
+        doubles=_to_device_csr(tables.doubles, False),
+        apid=to_device(tables.apid),
+        asign=to_device(tables.asign),
+        singles_sell=to_device(tables.singles_sell),
+        doubles_sell=_to_device_doubles_sell(tables.doubles_sell, False),
+    )
+
+
+def _to_device_beta(tables: BetaTables, upload_positions: bool) -> BetaTables:
+
+    if upload_positions:
+        return to_device(tables)
+
+    return BetaTables(
+        singles=_to_device_csr(tables.singles, True),
+        doubles=_to_device_csr(tables.doubles, False),
+    )
 
 
 def build_tile_tables(
@@ -178,16 +232,16 @@ def build_tile_tables(
     flip_masks: dict,
     options: TableOptions,
     threads: int = 1,
+    keep_host: bool = False,
 ) -> tuple:
 
     started = time.perf_counter()
     coord_alpha, coord_beta = coords
-    alpha = {
+    host_alpha = {
         coord_alpha: alpha_tables(
             self_tables["alpha2"], self_tables["alpha4"], alpha_bra, options
         )
     }
-    beta = {coord_beta: beta_tables(self_tables["beta2"], self_tables["beta4"])}
     for coord in sorted(alpha_peers):
         built = _build_axis_connection_tables(
             alpha_bra,
@@ -196,25 +250,96 @@ def build_tile_tables(
             flip_masks["alpha4"],
             threads,
         )
-        alpha[coord] = alpha_tables(built["csr2"], built["csr4"], alpha_bra, options)
-    for coord in sorted(beta_peers):
-        built = _build_axis_connection_tables(
-            beta_bra,
-            beta_peers[coord],
-            flip_masks["beta2"],
-            flip_masks["beta4"],
-            threads,
+        host_alpha[coord] = alpha_tables(
+            built["csr2"], built["csr4"], alpha_bra, options
         )
-        beta[coord] = beta_tables(built["csr2"], built["csr4"])
+
+    same_bra_masks = (
+        np.array_equal(alpha_bra, beta_bra)
+        and flip_masks["alpha2"] == flip_masks["beta2"]
+        and flip_masks["alpha4"] == flip_masks["beta4"]
+    )
+    beta_match_alpha = {}
+
+    if same_bra_masks:
+        beta_match_alpha[coord_beta] = coord_alpha
+
+        for cb in sorted(beta_peers):
+            b_src = beta_peers[cb]
+
+            if np.array_equal(b_src, alpha_bra):
+                beta_match_alpha[cb] = coord_alpha
+            else:
+                for ca in sorted(alpha_peers):
+                    if np.array_equal(b_src, alpha_peers[ca]):
+                        beta_match_alpha[cb] = ca
+                        break
+
+    if coord_beta in beta_match_alpha:
+        matched = host_alpha[beta_match_alpha[coord_beta]]
+        host_beta = {coord_beta: BetaTables(matched.singles, matched.doubles)}
+    else:
+        host_beta = {
+            coord_beta: beta_tables(self_tables["beta2"], self_tables["beta4"])
+        }
+
+    for coord in sorted(beta_peers):
+        if coord in beta_match_alpha:
+            matched = host_alpha[beta_match_alpha[coord]]
+            host_beta[coord] = BetaTables(matched.singles, matched.doubles)
+        else:
+            built = _build_axis_connection_tables(
+                beta_bra,
+                beta_peers[coord],
+                flip_masks["beta2"],
+                flip_masks["beta4"],
+                threads,
+            )
+            host_beta[coord] = beta_tables(built["csr2"], built["csr4"])
+
     host_seconds = time.perf_counter() - started
     started = time.perf_counter()
-    alpha = {coord: to_device(tables) for coord, tables in alpha.items()}
-    beta = {coord: to_device(tables) for coord, tables in beta.items()}
+    alpha = {
+        coord: _to_device_alpha(tables, options.upload_positions)
+        for coord, tables in host_alpha.items()
+    }
+    beta = {}
+
+    for coord, tables in host_beta.items():
+        if coord in beta_match_alpha:
+            a_dev = alpha[beta_match_alpha[coord]]
+
+            if a_dev.singles.positions[0] is not None:
+                b_pos = a_dev.singles.positions
+            else:
+                b_pos = to_device(tables.singles.positions)
+
+            beta[coord] = BetaTables(
+                Csr(a_dev.singles.ptr, a_dev.singles.j, b_pos),
+                a_dev.doubles,
+            )
+        else:
+            beta[coord] = _to_device_beta(tables, options.upload_positions)
+
     sources = {
         rank: SourceTables(alpha[ca], beta[cb])
         for rank, (ca, cb) in source_coords.items()
     }
-    return TileTables(alpha, beta, sources), host_seconds, time.perf_counter() - started
+    upload_seconds = time.perf_counter() - started
+
+    if keep_host:
+        host_sources = {
+            rank: SourceTables(host_alpha[ca], host_beta[cb])
+            for rank, (ca, cb) in source_coords.items()
+        }
+        return (
+            TileTables(alpha, beta, sources),
+            TileTables(host_alpha, host_beta, host_sources),
+            host_seconds,
+            upload_seconds,
+        )
+
+    return TileTables(alpha, beta, sources), host_seconds, upload_seconds
 
 
 def alpha_tables(
@@ -224,7 +349,15 @@ def alpha_tables(
     a2_ptr, a2_j, a2_p0, a2_p1 = singles[:4]
     a4_ptr, a4_j, a4_p0, a4_p1, a4_p2, a4_p3 = doubles
     tables = dict(singles=_csr(singles[:4]), doubles=_csr(doubles))
-    sell = _alpha4_sell(a4_ptr, a4_j, a4_p0, a4_p1, a4_p2, a4_p3)
+    sell = _alpha4_sell(
+        a4_ptr,
+        a4_j,
+        a4_p0,
+        a4_p1,
+        a4_p2,
+        a4_p3,
+        pack_positions=options.upload_positions,
+    )
     tables["doubles_sell"] = DoublesSell(sell[0], sell[1], sell[2], tuple(sell[3:]))
     if options.factored:
         apid, asign = _alpha2_apid_asign(
@@ -259,18 +392,37 @@ def to_device(value):
     return value
 
 
-def array_bytes(value) -> int:
+def _array_bytes(value, seen: set) -> int:
 
     if value is None:
         return 0
+
     if dataclasses.is_dataclass(value):
         return sum(
-            array_bytes(getattr(value, field.name))
+            _array_bytes(getattr(value, field.name), seen)
             for field in dataclasses.fields(value)
         )
+
     if isinstance(value, tuple):
-        return sum(array_bytes(item) for item in value)
+        return sum(_array_bytes(item, seen) for item in value)
+
+    if hasattr(value, "data") and hasattr(value.data, "ptr"):
+        addr = int(value.data.ptr)
+    else:
+        addr = id(value)
+
+    key = (type(value), addr, int(value.nbytes))
+
+    if key in seen:
+        return 0
+
+    seen.add(key)
     return int(value.nbytes)
+
+
+def array_bytes(value) -> int:
+
+    return _array_bytes(value, set())
 
 
 def arm_cache_sizes(lengths: ArmCacheLengths, num_alpha: int, num_beta: int) -> dict:
@@ -506,9 +658,9 @@ def _alpha2_sell(a2_ptr, a2_j, apid, asign, warp=SELL_SLICE_ROWS):
                 f"alpha2 pair-id {int(sapid.max())} exceeds the 16-bit mode-10 field"
             )
     _a2_asign = np.ascontiguousarray(asign, dtype=np.int8)
-    if _a2_asign.size:
-        if not set(np.unique(_a2_asign).tolist()) <= {-1, 1}:
-            raise ValueError("alpha2 asign not in {-1,+1}")
+
+    if _a2_asign.size and not np.all((_a2_asign == -1) | (_a2_asign == 1)):
+        raise ValueError("alpha2 asign not in {-1,+1}")
     spack = (
         sj.astype(np.uint64)
         | (
@@ -530,16 +682,29 @@ def _alpha2_sell(a2_ptr, a2_j, apid, asign, warp=SELL_SLICE_ROWS):
     )
 
 
-def _alpha4_sell(a4_ptr, a4_j, a4_p0, a4_p1, a4_p2, a4_p3, warp=SELL_SLICE_ROWS):
+def _alpha4_sell(
+    a4_ptr,
+    a4_j,
+    a4_p0,
+    a4_p1,
+    a4_p2,
+    a4_p3,
+    warp=SELL_SLICE_ROWS,
+    pack_positions: bool = True,
+):
 
     off, row_len, dst = _sell_layout(a4_ptr, warp)
     total = int(off[-1])
     sj = np.zeros(total, dtype=np.int32)
+    sj[dst] = np.ascontiguousarray(a4_j, dtype=np.int32)
+
+    if not pack_positions:
+        return off, row_len.astype(np.int32), sj, None, None, None, None
+
     sp0 = np.zeros(total, dtype=np.uint8)
     sp1 = np.zeros(total, dtype=np.uint8)
     sp2 = np.zeros(total, dtype=np.uint8)
     sp3 = np.zeros(total, dtype=np.uint8)
-    sj[dst] = np.ascontiguousarray(a4_j, dtype=np.int32)
     sp0[dst] = np.ascontiguousarray(a4_p0, dtype=np.uint8)
     sp1[dst] = np.ascontiguousarray(a4_p1, dtype=np.uint8)
     sp2[dst] = np.ascontiguousarray(a4_p2, dtype=np.uint8)

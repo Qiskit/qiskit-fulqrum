@@ -447,6 +447,468 @@ std::vector<T> build_cross_sector_table(const OperatorTables& tables,
     return table;
 }
 
+inline void build_tile_pair_table_into(const OperatorTables& tables,
+                                       const HalfKeyView& store,
+                                       const SectorGroupIndex& groups,
+                                       const int sector,
+                                       const std::array<std::size_t, 2>& num_pairs,
+                                       const std::size_t other_begin,
+                                       const std::size_t other_end,
+                                       const std::size_t orbitals,
+                                       const bool transpose,
+                                       double* out,
+                                       double* out_largest,
+                                       double* out_asymmetry)
+{
+    const FactorList& factors = tables.factors();
+    const int other = 1 - sector;
+
+    if(sector < 0 || sector > 1 || other_begin > other_end ||
+       other_end > store.num_half_keys(1 - sector))
+    {
+        throw std::invalid_argument("Invalid tile cross-table range.");
+    }
+
+    const std::size_t n_rows = other_end - other_begin;
+    const std::size_t n_pairs = num_pairs[sector];
+    double largest = 0.0;
+    double asymmetry = 0.0;
+
+    if(n_rows == 0 || n_pairs == 0)
+    {
+        *out_largest = 0.0;
+        *out_asymmetry = 0.0;
+        return;
+    }
+
+    struct ActiveCross
+    {
+        std::size_t gpu_pair;
+        EntryRange cross0;
+        EntryRange cross1;
+    };
+
+    std::vector<ActiveCross> active;
+    active.reserve(n_pairs);
+
+    for(std::size_t high = 1; high < orbitals; high++)
+    {
+        for(std::size_t low = 0; low < high; low++)
+        {
+            const std::size_t core_pair = high * (high - 1) / 2 + low;
+            const std::uint32_t group = groups.single[sector][core_pair];
+
+            if(group == NO_GROUP)
+            {
+                continue;
+            }
+
+            const EntryRange c0 = tables.group(group).single[0].cross;
+            const EntryRange c1 = tables.group(group).single[1].cross;
+
+            if(c0.end > c0.begin || c1.end > c1.begin)
+            {
+                const std::size_t gpu_pair = low * (2 * orbitals - low - 1) / 2 + (high - low - 1);
+                active.push_back(ActiveCross{gpu_pair, c0, c1});
+            }
+        }
+    }
+
+    if(!transpose)
+    {
+#pragma omp parallel reduction(max : largest, asymmetry)
+        {
+            std::vector<KeyWord> row(store.num_words());
+
+#pragma omp for schedule(dynamic, 32)
+            for(std::size_t r = 0; r < n_rows; r++)
+            {
+                embed_half_string(store, other, other_begin + r, row.data());
+                double* dst = out + r * n_pairs;
+                std::fill(dst, dst + n_pairs, 0.0);
+
+                for(const ActiveCross& ac : active)
+                {
+                    double v0 = 0.0;
+
+                    if(ac.cross0.end > ac.cross0.begin)
+                    {
+                        v0 = to_value<double>(
+                            factors.sum(ac.cross0.begin, ac.cross0.end, row.data()));
+                    }
+
+                    double v1 = 0.0;
+
+                    if(ac.cross1.end > ac.cross1.begin)
+                    {
+                        v1 = to_value<double>(
+                            factors.sum(ac.cross1.begin, ac.cross1.end, row.data()));
+                    }
+
+                    dst[ac.gpu_pair] = v0;
+                    const double a0 = std::abs(v0);
+                    const double a1 = std::abs(v1);
+                    const double diff = std::abs(v0 - v1);
+
+                    if(a0 > largest)
+                    {
+                        largest = a0;
+                    }
+
+                    if(a1 > largest)
+                    {
+                        largest = a1;
+                    }
+
+                    if(diff > asymmetry)
+                    {
+                        asymmetry = diff;
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        // Compute in row-major scratch per 32-row block, then transpose into (n_pairs, n_rows)
+        constexpr std::size_t kBlock = 32;
+        const std::size_t n_blocks = (n_rows + kBlock - 1) / kBlock;
+
+#pragma omp parallel reduction(max : largest, asymmetry)
+        {
+            std::vector<KeyWord> row(store.num_words());
+            std::vector<double> tile(kBlock * n_pairs);
+
+#pragma omp for schedule(dynamic, 1)
+            for(std::size_t blk = 0; blk < n_blocks; blk++)
+            {
+                const std::size_t r0 = blk * kBlock;
+                const std::size_t r1 = std::min(r0 + kBlock, n_rows);
+                const std::size_t cnt = r1 - r0;
+                std::fill(tile.begin(), tile.begin() + cnt * n_pairs, 0.0);
+
+                for(std::size_t dr = 0; dr < cnt; dr++)
+                {
+                    embed_half_string(store, other, other_begin + r0 + dr, row.data());
+                    double* dst = tile.data() + dr * n_pairs;
+
+                    for(const ActiveCross& ac : active)
+                    {
+                        double v0 = 0.0;
+
+                        if(ac.cross0.end > ac.cross0.begin)
+                        {
+                            v0 = to_value<double>(
+                                factors.sum(ac.cross0.begin, ac.cross0.end, row.data()));
+                        }
+
+                        double v1 = 0.0;
+
+                        if(ac.cross1.end > ac.cross1.begin)
+                        {
+                            v1 = to_value<double>(
+                                factors.sum(ac.cross1.begin, ac.cross1.end, row.data()));
+                        }
+
+                        dst[ac.gpu_pair] = v0;
+                        const double a0 = std::abs(v0);
+                        const double a1 = std::abs(v1);
+                        const double diff = std::abs(v0 - v1);
+
+                        if(a0 > largest)
+                        {
+                            largest = a0;
+                        }
+
+                        if(a1 > largest)
+                        {
+                            largest = a1;
+                        }
+
+                        if(diff > asymmetry)
+                        {
+                            asymmetry = diff;
+                        }
+                    }
+                }
+
+                for(std::size_t p = 0; p < n_pairs; p++)
+                {
+                    double* out_row = out + p * n_rows + r0;
+
+                    for(std::size_t dr = 0; dr < cnt; dr++)
+                    {
+                        out_row[dr] = tile[dr * n_pairs + p];
+                    }
+                }
+            }
+        }
+    }
+
+    *out_largest = largest;
+    *out_asymmetry = asymmetry;
+}
+
+/**
+ * Extracts exact linear weights (C0, W) such that for every half-string r in
+ * sector (1 - sector) with bits b_q in {0, 1} for q in [0, other_orbitals):
+ *   pair_table[r, p] = C0[p] + sum_{q=0}^{other_orbitals-1} b_q * W[q, p].
+ * Returns false if any active entry depends on more than one bit in (1 - sector).
+ */
+inline bool extract_linear_pair_table(const OperatorTables& tables,
+                                      const HalfKeyView& store,
+                                      const SectorGroupIndex& groups,
+                                      const int sector,
+                                      const std::array<std::size_t, 2>& num_pairs,
+                                      const std::size_t orbitals,
+                                      const std::size_t other_orbitals,
+                                      double* c0_0,
+                                      double* w_0,
+                                      double* c0_1,
+                                      double* w_1)
+{
+    if(sector < 0 || sector > 1)
+    {
+        return false;
+    }
+
+    const FactorList& factors = tables.factors();
+    const std::size_t n_words = factors.num_words;
+    const std::size_t n_pairs = num_pairs[sector];
+
+    if(n_pairs == 0)
+    {
+        return true;
+    }
+
+    std::fill(c0_0, c0_0 + n_pairs, 0.0);
+    std::fill(c0_1, c0_1 + n_pairs, 0.0);
+
+    if(other_orbitals > 0)
+    {
+        std::fill(w_0, w_0 + other_orbitals * n_pairs, 0.0);
+        std::fill(w_1, w_1 + other_orbitals * n_pairs, 0.0);
+    }
+
+    const int other = 1 - sector;
+    std::size_t shift = 0;
+
+    if(other != 0)
+    {
+        shift = store.split_bit();
+    }
+
+    const std::size_t other_end_bit = shift + other_orbitals;
+
+    // Precompute mask of bits belonging to [shift, other_end_bit) per word.
+    std::vector<KeyWord> other_mask(n_words, KeyWord(0));
+
+    for(std::size_t bit = shift; bit < other_end_bit; bit++)
+    {
+        const std::size_t w = bit / KEY_WORD_BITS;
+
+        if(w < n_words)
+        {
+            other_mask[w] |= (KeyWord(1) << (bit % KEY_WORD_BITS));
+        }
+    }
+
+    auto accumulate_range =
+        [&](const EntryRange range, const std::size_t gpu_pair, double* c0, double* w_mat) -> bool {
+        for(std::size_t entry = range.begin; entry < range.end; entry++)
+        {
+            const KeyWord* projector = factors.entry_masks(entry);
+            const KeyWord* expected = projector + n_words;
+            const KeyWord* parity = expected + n_words;
+
+            bool always_zero = false;
+            int active_count = 0;
+            std::size_t active_bit = 0;
+            std::size_t active_word = 0;
+            KeyWord active_bit_mask = 0;
+
+            for(std::size_t w = 0; w < n_words; w++)
+            {
+                const KeyWord proj = projector[w];
+                const KeyWord exp = expected[w];
+                const KeyWord par = parity[w];
+                const KeyWord om = other_mask[w];
+
+                // Any expected bit outside `other` (where row is always 0) or
+                // where projector is 0 causes mismatch != 0 for every row.
+                if((exp & (~om | ~proj)) != 0)
+                {
+                    always_zero = true;
+                    break;
+                }
+
+                const KeyWord active = (proj | par) & om;
+
+                if(active != 0)
+                {
+                    const int cnt = __builtin_popcountll(active);
+                    active_count += cnt;
+
+                    if(active_count > 1)
+                    {
+                        return false;
+                    }
+
+                    const unsigned int tz = static_cast<unsigned int>(__builtin_ctzll(active));
+                    active_word = w;
+                    active_bit = w * KEY_WORD_BITS + tz;
+                    active_bit_mask = KeyWord(1) << tz;
+                }
+            }
+
+            if(always_zero)
+            {
+                continue;
+            }
+
+            const double val = to_value<double>(factors.values[entry]);
+
+            if(active_count == 0)
+            {
+                c0[gpu_pair] += val;
+            }
+            else
+            {
+                const KeyWord proj = projector[active_word];
+                const KeyWord exp = expected[active_word];
+                const KeyWord par = parity[active_word];
+
+                double v0 = 0.0;
+
+                if((exp & active_bit_mask) == 0)
+                {
+                    v0 = val;
+                }
+
+                double v1 = 0.0;
+
+                if(((proj ^ exp) & active_bit_mask) == 0)
+                {
+                    if((par & active_bit_mask) != 0)
+                    {
+                        v1 = -val;
+                    }
+                    else
+                    {
+                        v1 = val;
+                    }
+                }
+
+                const std::size_t q = active_bit - shift;
+                c0[gpu_pair] += v0;
+                w_mat[q * n_pairs + gpu_pair] += (v1 - v0);
+            }
+        }
+
+        return true;
+    };
+
+    for(std::size_t high = 1; high < orbitals; high++)
+    {
+        for(std::size_t low = 0; low < high; low++)
+        {
+            const std::size_t core_pair = high * (high - 1) / 2 + low;
+            const std::uint32_t group = groups.single[sector][core_pair];
+
+            if(group == NO_GROUP)
+            {
+                continue;
+            }
+
+            const EntryRange r0 = tables.group(group).single[0].cross;
+            const EntryRange r1 = tables.group(group).single[1].cross;
+
+            if(r0.end == r0.begin && r1.end == r1.begin)
+            {
+                continue;
+            }
+
+            const std::size_t gpu_pair = low * (2 * orbitals - low - 1) / 2 + (high - low - 1);
+
+            if(!accumulate_range(r0, gpu_pair, c0_0, w_0))
+            {
+                return false;
+            }
+
+            if(!accumulate_range(r1, gpu_pair, c0_1, w_1))
+            {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+inline void build_aabb_coefficients_into(const OperatorTables& tables,
+                                         const std::size_t num_alpha,
+                                         const std::size_t num_beta,
+                                         double* out)
+{
+    std::size_t alpha_pairs = 0;
+
+    if(num_alpha > 1)
+    {
+        alpha_pairs = num_alpha * (num_alpha - 1) / 2;
+    }
+
+    std::size_t beta_pairs = 0;
+
+    if(num_beta > 1)
+    {
+        beta_pairs = num_beta * (num_beta - 1) / 2;
+    }
+
+    if(alpha_pairs == 0 || beta_pairs == 0)
+    {
+        return;
+    }
+
+    std::fill(out, out + beta_pairs * alpha_pairs, 0.0);
+    const std::vector<width_t>& rank = tables.layout().rank_in_sector;
+    const std::vector<std::uint8_t>& sector_of = tables.layout().sector_of;
+
+    for(std::size_t group = 0; group < tables.num_groups(); group++)
+    {
+        const GroupData& plan = tables.group(group);
+
+        if(plan.tier != GroupTier::cross_sector_double)
+        {
+            continue;
+        }
+
+        std::size_t a[2];
+        std::size_t b[2];
+        int na = 0;
+        int nb = 0;
+
+        for(const width_t qubit : plan.flips)
+        {
+            if(sector_of[qubit] == 0)
+            {
+                a[na++] = rank[qubit];
+            }
+            else
+            {
+                b[nb++] = rank[qubit];
+            }
+        }
+
+        const std::size_t al = std::min(a[0], a[1]);
+        const std::size_t ah = std::max(a[0], a[1]);
+        const std::size_t bl = std::min(b[0], b[1]);
+        const std::size_t bh = std::max(b[0], b[1]);
+        const std::size_t a_gpu = al * (2 * num_alpha - al - 1) / 2 + (ah - al - 1);
+        const std::size_t b_gpu = bl * (2 * num_beta - bl - 1) / 2 + (bh - bl - 1);
+        out[b_gpu * alpha_pairs + a_gpu] = to_value<double>(plan.cross_values[0]);
+    }
+}
+
 inline void tile_edge_values(const OperatorTables& tables,
                              const HalfKeyView& store,
                              const SectorGroupIndex& groups,
@@ -523,6 +985,109 @@ inline void tile_edge_values(const OperatorTables& tables,
                 if(occupied != 2)
                 {
                     continue;
+                }
+
+                const std::uint32_t group =
+                    double_connection_group(groups, sector, num_pairs, ranks);
+
+                if(group != NO_GROUP)
+                {
+                    double_values[edge] =
+                        double_connection_value<double>(tables, group, key, row.data(), ranks);
+                }
+            }
+        }
+    }
+}
+
+inline void tile_edge_values_split(const OperatorTables& tables,
+                                   const HalfKeyView& store,
+                                   const SectorGroupIndex& groups,
+                                   const int sector,
+                                   const std::array<std::size_t, 2>& num_pairs,
+                                   const std::size_t bra_begin,
+                                   const std::size_t num_bra,
+                                   const std::int64_t* single_offsets,
+                                   const std::uint8_t* s_p0,
+                                   const std::uint8_t* s_p1,
+                                   const std::int64_t* double_offsets,
+                                   const std::uint8_t* d_p0,
+                                   const std::uint8_t* d_p1,
+                                   const std::uint8_t* d_p2,
+                                   const std::uint8_t* d_p3,
+                                   double* single_values,
+                                   std::int8_t* own_signs,
+                                   std::int8_t* jw_signs,
+                                   double* double_values)
+{
+    if(sector < 0 || sector > 1 || checked_add(bra_begin, num_bra) > store.num_half_keys(sector))
+    {
+        throw std::invalid_argument("Invalid tile sector or bra range.");
+    }
+
+#pragma omp parallel
+    {
+        std::vector<KeyWord> row(store.num_words());
+
+#pragma omp for schedule(dynamic, 64)
+        for(std::size_t string = 0; string < num_bra; string++)
+        {
+            const KeyWord* key = store.half_key(sector, bra_begin + string);
+            embed_half_string(store, sector, bra_begin + string, row.data());
+
+            for(std::int64_t edge = single_offsets[string]; edge < single_offsets[string + 1];
+                edge++)
+            {
+                const std::size_t p0 = s_p0[edge];
+                const std::size_t p1 = s_p1[edge];
+                std::size_t low = p0;
+                std::size_t high = p1;
+
+                if(p1 < p0)
+                {
+                    low = p1;
+                    high = p0;
+                }
+
+                single_values[edge] = 0.0;
+                own_signs[edge] = 0;
+                jw_signs[edge] = static_cast<std::int8_t>(between_sign(key, low, high));
+
+                if(half_bit(key, low) == half_bit(key, high))
+                {
+                    continue;
+                }
+
+                int direction = 1;
+
+                if(half_bit(key, low))
+                {
+                    direction = 0;
+                }
+
+                const SingleConnection<double> connection = single_connection<double>(
+                    tables, groups, sector, row.data(), rank_pair_index(low, high), direction);
+                single_values[edge] = connection.value;
+                own_signs[edge] = static_cast<std::int8_t>(connection.own_sign);
+            }
+
+            for(std::int64_t edge = double_offsets[string]; edge < double_offsets[string + 1];
+                edge++)
+            {
+                std::array<std::size_t, 4> ranks = {d_p0[edge], d_p1[edge], d_p2[edge], d_p3[edge]};
+                const int occupied = half_bit(key, ranks[0]) + half_bit(key, ranks[1]) +
+                                     half_bit(key, ranks[2]) + half_bit(key, ranks[3]);
+
+                double_values[edge] = 0.0;
+
+                if(occupied != 2)
+                {
+                    continue;
+                }
+
+                if(!(ranks[0] < ranks[1] && ranks[1] < ranks[2] && ranks[2] < ranks[3]))
+                {
+                    std::sort(ranks.begin(), ranks.end());
                 }
 
                 const std::uint32_t group =
