@@ -127,32 +127,62 @@ def clique_edge_group_plan(words, rows, n_rows, tile_rows):
         raise ValueError("beta words and rows disagree")
     bpid = ((words >> np.uint64(32)) & np.uint64(0xFFFF)).astype(np.int64)
     tile = rows // tile_rows
-    order = np.lexsort((bpid, tile))
-    t_s, b_s, w_s = tile[order], bpid[order], words[order]
-    row_in = (rows[order] - t_s * tile_rows).astype(np.uint64)
-    ew = (
-        (w_s & np.uint64(0xFFFFFFFF))
-        | (row_in << np.uint64(32))
-        | (w_s & np.uint64(1 << 63))
-    )
-    key = t_s * 65536 + b_s
-    starts = (
-        np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
-        if len(key)
-        else np.empty(0, np.int64)
-    )
-
-    group_of = (
-        np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, len(key)]))
-        if len(key)
-        else np.empty(0, np.int64)
-    )
-    by_row = np.lexsort((row_in, group_of))
-    gr, rr = group_of[by_row], row_in[by_row]
-    distinct_rows = bool(
-        len(key) < 2 or not np.any((gr[1:] == gr[:-1]) & (rr[1:] == rr[:-1]))
-    )
     ntiles = (int(n_rows) + tile_rows - 1) // tile_rows
+
+    if tile_rows <= 65536 and ntiles < (1 << 32):
+        row_in_u = (rows - tile * tile_rows).astype(np.uint64)
+        packed = (
+            (tile.astype(np.uint64) << np.uint64(32))
+            | (bpid.astype(np.uint64) << np.uint64(16))
+            | row_in_u
+        )
+        order = np.argsort(packed)
+        packed_s = packed[order]
+        t_s = (packed_s >> np.uint64(32)).astype(np.int64)
+        b_s = ((packed_s >> np.uint64(16)) & np.uint64(0xFFFF)).astype(np.int64)
+        row_in = packed_s & np.uint64(0xFFFF)
+        w_s = words[order]
+        ew = (
+            (w_s & np.uint64(0xFFFFFFFF))
+            | (row_in << np.uint64(32))
+            | (w_s & np.uint64(1 << 63))
+        )
+        key = packed_s >> np.uint64(16)
+
+        if len(key):
+            starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+        else:
+            starts = np.empty(0, np.int64)
+
+        distinct_rows = bool(
+            len(packed_s) < 2 or not np.any(packed_s[1:] == packed_s[:-1])
+        )
+    else:
+        order = np.lexsort((bpid, tile))
+        t_s, b_s, w_s = tile[order], bpid[order], words[order]
+        row_in = (rows[order] - t_s * tile_rows).astype(np.uint64)
+        ew = (
+            (w_s & np.uint64(0xFFFFFFFF))
+            | (row_in << np.uint64(32))
+            | (w_s & np.uint64(1 << 63))
+        )
+        key = t_s * 65536 + b_s
+
+        if len(key):
+            starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+            group_of = np.repeat(
+                np.arange(len(starts)), np.diff(np.r_[starts, len(key)])
+            )
+        else:
+            starts = np.empty(0, np.int64)
+            group_of = np.empty(0, np.int64)
+
+        by_row = np.lexsort((row_in, group_of))
+        gr, rr = group_of[by_row], row_in[by_row]
+        distinct_rows = bool(
+            len(key) < 2 or not np.any((gr[1:] == gr[:-1]) & (rr[1:] == rr[:-1]))
+        )
+
     return dict(
         words=np.ascontiguousarray(ew, dtype=np.uint64),
         group_ptr=_int32(np.r_[starts, len(key)], "clique group offsets"),
@@ -283,12 +313,41 @@ def parent_plan_score(plan):
     )
 
 
+try:
+    from .operator_check import fast_parent_plans_u64 as _native_parent_plans_u64
+except ImportError:  # pragma: no cover
+    _native_parent_plans_u64 = None
+
+
+def _can_use_native_parent_plan(alpha, off, lengths, pack) -> bool:
+    import numpy as np
+
+    if _native_parent_plans_u64 is None:
+        return False
+
+    a = np.asarray(alpha)
+
+    if a.ndim != 1 or (a.size and a.dtype.kind not in "iu") or np.any(a < 0):
+        return False
+
+    p = np.asarray(pack)
+    return p.ndim == 1 and p.dtype == np.dtype(np.uint64)
+
+
 def parent_plans(alpha, off, lengths, pack, num_alpha, min_parent, kinds) -> list:
     """One plan per kind; the kind-independent work is done once."""
 
     kinds = tuple(kinds)
+
     for kind in kinds:
         _check_parent_arguments(alpha, num_alpha, min_parent, kind)
+
+    if _can_use_native_parent_plan(alpha, off, lengths, pack):
+        off_i = _integers(off, "offsets")
+        len_i = _integers(lengths, "lengths")
+        return _native_parent_plans_u64(
+            alpha, off_i, len_i, pack, int(num_alpha), int(min_parent), kinds
+        )
     prepared = (
         _parent_prepare(alpha, off, lengths, pack, num_alpha)
         if len(kinds) > 1
@@ -296,7 +355,14 @@ def parent_plans(alpha, off, lengths, pack, num_alpha, min_parent, kinds) -> lis
     )
     return [
         parent_plan(
-            alpha, off, lengths, pack, num_alpha, min_parent, kind=kind, prepared=prepared
+            alpha,
+            off,
+            lengths,
+            pack,
+            num_alpha,
+            min_parent,
+            kind=kind,
+            prepared=prepared,
         )
         for kind in kinds
     ]
@@ -539,6 +605,14 @@ def parent_plan(
     )
 
     _check_parent_arguments(alpha, num_alpha, min_parent, kind)
+
+    if prepared is None and _can_use_native_parent_plan(alpha, off, lengths, pack):
+        off_i = _integers(off, "offsets")
+        len_i = _integers(lengths, "lengths")
+        return _native_parent_plans_u64(
+            alpha, off_i, len_i, pack, int(num_alpha), int(min_parent), (kind,)
+        )[0]
+
     if prepared is None:
         prepared = _parent_prepare(alpha, off, lengths, pack, num_alpha)
     (

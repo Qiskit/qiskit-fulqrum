@@ -74,20 +74,23 @@ def retile(edge_words, group_offsets, group_pairs, tile_group_offsets, tile_rows
         raise ValueError(
             f"LBG needs at most {MAX_ROWS + 1} output rows (16-bit row field)"
         )
-    order = np.lexsort((erow, epair))
+    sort_key = (epair.astype(np.uint64) << np.uint64(16)) | erow.astype(np.uint64)
+    order = np.argsort(sort_key)
     out = (words & ~(np.uint64(0xFFFF) << np.uint64(32))) | (
         erow.astype(np.uint64) << np.uint64(32)
     )
-    out, epair, erow = out[order], epair[order], erow[order]
-    starts = (
-        np.flatnonzero(np.r_[True, epair[1:] != epair[:-1]])
-        if len(epair)
-        else np.zeros(0, np.int64)
-    )
-    goff_n = np.r_[starts, len(epair)].astype(np.int64)
-    gid = np.repeat(np.arange(len(starts)), np.diff(goff_n))
-    if len(np.unique(gid * (MAX_ROWS + 2) + erow)) != len(erow):
+    sort_key_s = sort_key[order]
+    out, epair = out[order], epair[order]
+
+    if len(sort_key_s) >= 2 and np.any(sort_key_s[1:] == sort_key_s[:-1]):
         raise ValueError("LBG needs distinct rows inside a beta-pair group")
+
+    if len(epair):
+        starts = np.flatnonzero(np.r_[True, epair[1:] != epair[:-1]])
+    else:
+        starts = np.zeros(0, np.int64)
+
+    goff_n = np.r_[starts, len(epair)].astype(np.int64)
     return out, goff_n, epair[starts].astype(np.int32)
 
 
@@ -137,34 +140,67 @@ def small_cliques(
     sizes = np.diff(ptr)
     if len(sizes) and (sizes.min() < 2 or sizes.max() > 5):
         raise ValueError("RSL needs residual cliques of 2 to 5 members")
-    groups = {}
-    for p in range(len(ptr) - 1):
-        ms = mem[ptr[p] : ptr[p + 1]]
-        orbs = tuple(((ms >> np.uint64(32)) & np.uint64(0xFF)).astype(int).tolist())
-        groups.setdefault((len(ms), orbs), []).append(ms)
-    out, pools = {}, {}
-    for (m, _orbs), cl in sorted(groups.items()):
-        if len(cl) < UNIFORM_MIN:
-            pools.setdefault(m, []).extend(cl)
+    out = {}
+
+    if len(sizes) == 0:
+        return out
+
+    orbs_all = ((mem >> np.uint64(32)) & np.uint64(0xFF)).astype(np.uint64)
+
+    for m in range(2, 6):
+        mask = sizes == m
+
+        if not np.any(mask):
             continue
-        firsts, counts, members = out.setdefault((m, False), ([], [], []))
-        base = len(members) // m
-        for s in range(0, len(cl), 32):
-            firsts.append(base + s)
-            counts.append(min(32, len(cl) - s))
-        for ms in cl:
-            members.extend(ms.tolist())
-    for m, cl in pools.items():
-        firsts, counts, members = out.setdefault((m, True), ([], [], []))
-        for s in range(0, len(cl), 32):
-            firsts.append(s)
-            counts.append(min(32, len(cl) - s))
-        for ms in cl:
-            members.extend(ms.tolist())
-    return {
-        k: (np.asarray(f, np.int32), np.asarray(c, np.int32), np.asarray(mm, np.uint64))
-        for k, (f, c, mm) in out.items()
-    }
+
+        p_idx = np.flatnonzero(mask)
+        starts_m = ptr[p_idx]
+        idx = starts_m[:, None] + np.arange(m, dtype=np.int64)[None, :]
+        mems_m = mem[idx]
+        orbs_m = orbs_all[idx]
+        keys = np.zeros(len(p_idx), dtype=np.uint64)
+
+        for col in range(m):
+            keys = (keys << np.uint64(8)) | orbs_m[:, col]
+
+        order = np.argsort(keys, kind="stable")
+        keys_s = keys[order]
+        mems_s = mems_m[order]
+        grp_starts = np.flatnonzero(np.r_[True, keys_s[1:] != keys_s[:-1]])
+        grp_ends = np.r_[grp_starts[1:], len(keys_s)]
+        grp_lens = grp_ends - grp_starts
+        u_firsts, u_counts, u_chunks = [], [], []
+        u_base = 0
+        pool_chunks = []
+
+        for gs, ge, gl in zip(grp_starts, grp_ends, grp_lens):
+            if gl < UNIFORM_MIN:
+                pool_chunks.append(mems_s[gs:ge])
+            else:
+                for s in range(0, int(gl), 32):
+                    u_firsts.append(u_base + s)
+                    u_counts.append(min(32, int(gl) - s))
+
+                u_chunks.append(mems_s[gs:ge])
+                u_base += int(gl)
+
+        if u_chunks:
+            out[(m, False)] = (
+                np.asarray(u_firsts, np.int32),
+                np.asarray(u_counts, np.int32),
+                np.ascontiguousarray(np.concatenate(u_chunks, axis=0).reshape(-1)),
+            )
+
+        if pool_chunks:
+            pooled = np.ascontiguousarray(
+                np.concatenate(pool_chunks, axis=0).reshape(-1)
+            )
+            n_cl = pooled.size // m
+            p_firsts = np.arange(0, n_cl, 32, dtype=np.int32)
+            p_counts = np.minimum(32, n_cl - p_firsts).astype(np.int32)
+            out[(m, True)] = (p_firsts, p_counts, pooled)
+
+    return out
 
 
 def mixed_table(bf, bc, mem, m, coefficients_by_pair, orbitals):
@@ -192,6 +228,7 @@ def build_plan(
     alpha_strings,
     num_alpha,
     with_rsl=True,
+    rsl_cache=None,
 ):
 
     import cupy  # noqa: PLC0415
@@ -236,57 +273,97 @@ def build_plan(
         0,
         dict(lbg_words=int(len(words)), segments=int(len(sb)), columns=columns),
     )
-    groups = {}
     if with_rsl and cross.residual_edges:
         try:
             tasks = cupy.asnumpy(cross.tasks).reshape(-1, 3)
+
             if not np.array_equal(tasks[:, 0], np.arange(len(tasks))):
                 raise ValueError("RSL needs one residual task per output row, in order")
-            groups = small_cliques(
-                alpha_strings,
-                cupy.asnumpy(cross.residual_off),
-                cupy.asnumpy(cross.residual_lengths),
-                cupy.asnumpy(cross.residual_pack),
-                None
-                if cross.residual_order is None
-                else cupy.asnumpy(cross.residual_order),
-                num_alpha,
-            )
-        except ValueError as error:
-            stats["rsl_unavailable"] = str(error)[:120]
-    if groups:
-        orbitals = int(cross.orbitals)
-        gorb = cupy.asnumpy(cross.coefficients).reshape(-1, orbitals * orbitals)
-        for (m, mixed), (bf, bc, mem) in sorted(groups.items()):
-            per_block = n_src_rows * m * 32
-            per = len(bf) if not budget else max(1, min(len(bf), budget // per_block))
-            table = (
-                cupy.asarray(mixed_table(bf, bc, mem, m, gorb, orbitals))
-                if mixed
-                else None
-            )
-            rsl.append(
-                RslGroup(
-                    m,
-                    cupy.asarray(bf),
-                    cupy.asarray(bc),
-                    cupy.asarray(mem),
-                    table,
-                    len(bf),
-                    per,
+
+            if rsl_cache is not None and "entries" in rsl_cache:
+                cached_entries = rsl_cache["entries"]
+
+                if "error" in rsl_cache:
+                    raise ValueError(rsl_cache["error"])
+            else:
+                if cross.residual_order is None:
+                    residual_order = None
+                else:
+                    residual_order = cupy.asnumpy(cross.residual_order)
+
+                groups = small_cliques(
+                    alpha_strings,
+                    cupy.asnumpy(cross.residual_off),
+                    cupy.asnumpy(cross.residual_lengths),
+                    cupy.asnumpy(cross.residual_pack),
+                    residual_order,
+                    num_alpha,
                 )
-            )
-            rsl_doubles = max(rsl_doubles, per * per_block)
-        stats.update(
-            rsl_blocks={
-                f"{g.members_per_clique}{'x' if g.coef_table is not None else 'u'}": g.num_blocks
-                for g in rsl
-            },
-            rsl_table_mb=sum(
-                g.coef_table.nbytes for g in rsl if g.coef_table is not None
-            )
-            / 2**20,
-        )
+                cached_entries = []
+
+                if groups:
+                    orbitals = int(cross.orbitals)
+                    gorb = cupy.asnumpy(cross.coefficients).reshape(
+                        -1, orbitals * orbitals
+                    )
+
+                    for (m, mixed), (bf, bc, mem) in sorted(groups.items()):
+                        if mixed:
+                            table = cupy.asarray(
+                                mixed_table(bf, bc, mem, m, gorb, orbitals)
+                            )
+                        else:
+                            table = None
+
+                        cached_entries.append(
+                            (
+                                m,
+                                cupy.asarray(bf),
+                                cupy.asarray(bc),
+                                cupy.asarray(mem),
+                                table,
+                                len(bf),
+                            )
+                        )
+
+                if rsl_cache is not None:
+                    rsl_cache["entries"] = cached_entries
+
+            for m, d_bf, d_bc, d_mem, table, num_blocks in cached_entries:
+                per_block = n_src_rows * m * 32
+
+                if not budget:
+                    per = num_blocks
+                else:
+                    per = max(1, min(num_blocks, budget // per_block))
+
+                rsl.append(RslGroup(m, d_bf, d_bc, d_mem, table, num_blocks, per))
+                rsl_doubles = max(rsl_doubles, per * per_block)
+
+            if rsl:
+                rsl_blocks = {}
+
+                for g in rsl:
+                    if g.coef_table is not None:
+                        tag = "x"
+                    else:
+                        tag = "u"
+
+                    rsl_blocks[f"{g.members_per_clique}{tag}"] = g.num_blocks
+
+                stats.update(
+                    rsl_blocks=rsl_blocks,
+                    rsl_table_mb=sum(
+                        g.coef_table.nbytes for g in rsl if g.coef_table is not None
+                    )
+                    / 2**20,
+                )
+        except ValueError as error:
+            if rsl_cache is not None and "entries" not in rsl_cache:
+                rsl_cache["entries"] = []
+                rsl_cache["error"] = str(error)
+
+            stats["rsl_unavailable"] = str(error)[:120]
     stats.update(
         lbg_launches=sum(-(-bk.count // bk.per_launch) for bk in buckets),
         rsl_launches=sum(-(-g.num_blocks // g.per_launch) for g in rsl),
