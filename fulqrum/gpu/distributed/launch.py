@@ -168,16 +168,22 @@ def _record(launch: SourceLaunch, name: str) -> None:
 def _alpha_doubles(k, launch: SourceLaunch) -> None:
 
     view, cache = launch.view, launch.caches.get("aaaa")
-    if not (
-        launch.same_beta
-        and cache is not None
-        and view.get("d_alpha4_sell_off") is not None
-        and view.get("d_alpha4_sell_len") is not None
-        and view.get("d_alpha4_sell_j") is not None
-    ):
-        return
-    pair = launch.pair
     form = launch.aaaa_class
+
+    if form is None:
+        if not (
+            launch.same_beta
+            and cache is not None
+            and view.get("d_alpha4_sell_off") is not None
+            and view.get("d_alpha4_sell_len") is not None
+            and view.get("d_alpha4_sell_j") is not None
+        ):
+            return
+    elif not launch.same_beta:
+        return
+
+    pair = launch.pair
+
     if form is not None:
         c = form.classes
         _check(
@@ -308,14 +314,19 @@ def _alpha_singles(k, launch: SourceLaunch) -> None:
 def _beta_doubles(k, launch: SourceLaunch) -> None:
 
     view, cache = launch.view, launch.caches.get("bbbb")
-    if not (
-        launch.same_alpha
-        and cache is not None
-        and view.get("d_beta4_ptr") is not None
-        and view.get("d_beta4_j") is not None
-    ):
-        return
     form = launch.bbbb_class
+
+    if form is None:
+        if not (
+            launch.same_alpha
+            and cache is not None
+            and view.get("d_beta4_ptr") is not None
+            and view.get("d_beta4_j") is not None
+        ):
+            return
+    elif not launch.same_alpha:
+        return
+
     if form is not None:
         if form.num_tiles:
             _check(

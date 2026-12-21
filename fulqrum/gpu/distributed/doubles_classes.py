@@ -138,7 +138,7 @@ def double_class_tables(
     )
     blocks = xp.zeros(max(total, 2), dtype=xp.float64)
 
-    xp.add.at(blocks, pos, values[take_idx][keep_t])
+    blocks[pos] = values[take_idx][keep_t]
 
     resid = xp.flatnonzero(applied & ~in_class)
 
