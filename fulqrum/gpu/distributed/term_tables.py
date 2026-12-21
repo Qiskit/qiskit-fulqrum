@@ -92,9 +92,34 @@ def _group_terms(gpu_data, grp_offdiag_sizes, num_groups, size):
     return groups, owner, terms
 
 
+try:
+    from .operator_check import (
+        fast_assert_aa_bb_factor_cache_invariance as _native_assert_aa_bb_factor_cache_invariance,
+    )
+    from .operator_check import (
+        fast_assert_aaaa_bbbb_proj_invariance as _native_assert_aaaa_bbbb_proj_invariance,
+    )
+except ImportError:  # pragma: no cover
+    _native_assert_aaaa_bbbb_proj_invariance = None
+    _native_assert_aa_bb_factor_cache_invariance = None
+
+
 def _assert_aaaa_bbbb_proj_invariance(
     gpu_data, grp_offdiag_inds, grp_offdiag_sizes, num_groups, num_alpha
 ):
+
+    if _native_assert_aaaa_bbbb_proj_invariance is not None:
+        _native_assert_aaaa_bbbb_proj_invariance(
+            gpu_data["grp_ladder_ptrs"],
+            int(gpu_data["ladder_offset"]),
+            grp_offdiag_inds,
+            grp_offdiag_sizes,
+            int(num_groups),
+            int(num_alpha),
+            gpu_data["term_num_proj"],
+            gpu_data["term_proj_inds"],
+        )
+        return
 
     term_num_proj = np.asarray(gpu_data["term_num_proj"]).astype(np.int32)
     term_proj_inds = np.asarray(gpu_data["term_proj_inds"]).astype(np.int32)
@@ -188,6 +213,21 @@ def _assert_aaaa_bbbb_proj_invariance_reference(
 def _assert_aa_bb_factor_cache_invariance(
     gpu_data, grp_offdiag_inds, grp_offdiag_sizes, num_groups, num_alpha
 ):
+
+    if _native_assert_aa_bb_factor_cache_invariance is not None:
+        _native_assert_aa_bb_factor_cache_invariance(
+            gpu_data["grp_ladder_ptrs"],
+            int(gpu_data["ladder_offset"]),
+            grp_offdiag_inds,
+            grp_offdiag_sizes,
+            int(num_groups),
+            int(num_alpha),
+            gpu_data["term_num_proj"],
+            gpu_data["term_proj_inds"],
+            gpu_data["term_num_ops"],
+            gpu_data["term_inds"],
+        )
+        return
 
     term_num_proj = np.asarray(gpu_data["term_num_proj"]).astype(np.int32)
     term_proj_inds = np.asarray(gpu_data["term_proj_inds"]).astype(np.int32)
