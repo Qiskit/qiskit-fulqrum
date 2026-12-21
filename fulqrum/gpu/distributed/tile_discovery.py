@@ -27,9 +27,20 @@ if TYPE_CHECKING:
 try:
     from .tile_build import (
         build_tile_flip_csr_dense as _native_dense,
+    )
+    from .tile_build import (
+        build_tile_flip_csr_dense_pair as _native_dense_pair,
+    )
+    from .tile_build import (
         build_tile_flip_csr_dense_words as _native_dense_words,
+    )
+    from .tile_build import (
         build_tile_flip_csr_masks as _native_masks,
+    )
+    from .tile_build import (
         tile_has_popcount as _native_has_popcount,
+    )
+    from .tile_build import (
         tile_has_popcount_words as _native_has_popcount_words,
     )
 
@@ -173,7 +184,18 @@ def _tile_source_needed(
     return (b0 and (a2 or a4)) or (a0 and (b2 or b4)) or (a2 and b2)
 
 
+try:
+    from .operator_check import fast_group_flip_masks as _native_group_flip_masks
+except ImportError:  # pragma: no cover
+    _native_group_flip_masks = None
+
+
 def _group_flip_masks(grp_offdiag_inds, grp_offdiag_sizes, num_alpha: int):
+
+    if _native_group_flip_masks is not None:
+        return _native_group_flip_masks(
+            grp_offdiag_inds, grp_offdiag_sizes, int(num_alpha)
+        )
 
     sizes = np.asarray(grp_offdiag_sizes, dtype=np.int32)
     inds_all = np.asarray(grp_offdiag_inds, dtype=np.int64)
@@ -604,6 +626,48 @@ def _empty_csr_table(n_rows: int):
     return (ptr, empty, empty, empty, empty, empty)
 
 
+def _build_tile_flip_csr_pair(
+    bra_vals: np.ndarray,
+    src_vals: np.ndarray,
+    masks_2: list,
+    masks_4: list,
+    threads: int = 1,
+):
+    dense_work = len(bra_vals) * len(src_vals)
+    use_masks_2 = bool(masks_2) and len(bra_vals) * len(masks_2) * 8 < dense_work
+    use_masks_4 = bool(masks_4) and len(bra_vals) * len(masks_4) * 8 < dense_work
+
+    if (
+        _native_tile_build_enabled()
+        and np.ndim(bra_vals) == 1
+        and np.ndim(src_vals) == 1
+        and not use_masks_2
+        and not use_masks_4
+    ):
+        return _native_dense_pair(
+            np.ascontiguousarray(bra_vals, dtype=np.uint64),
+            np.ascontiguousarray(src_vals, dtype=np.uint64),
+            int(threads),
+        )
+
+    if (
+        not _native_tile_build_enabled()
+        and np.ndim(src_vals) == 1
+        and (use_masks_2 or use_masks_4)
+    ):
+        src_ht = _build_hash_table_simple(src_vals.astype(np.uint64))
+    else:
+        src_ht = None
+
+    csr2 = _build_tile_flip_csr_hybrid(
+        bra_vals, src_vals, masks_2, 2, src_ht, threads=threads
+    )
+    csr4 = _build_tile_flip_csr_hybrid(
+        bra_vals, src_vals, masks_4, 4, src_ht, threads=threads
+    )
+    return csr2, csr4
+
+
 def _build_tile_connection_tables(
     alpha_bra,
     beta_bra,
@@ -614,30 +678,35 @@ def _build_tile_connection_tables(
     threads: int = 1,
 ):
 
-    alpha_ht = (
-        _build_hash_table_simple(alpha_src.astype(np.uint64))
-        if flip_masks["alpha2"] or flip_masks["alpha4"]
-        else None
-    )
-    beta_ht = (
-        _build_hash_table_simple(beta_src.astype(np.uint64))
-        if flip_masks["beta2"] or flip_masks["beta4"]
-        else None
+    alpha2, alpha4 = _build_tile_flip_csr_pair(
+        alpha_bra,
+        alpha_src,
+        flip_masks["alpha2"],
+        flip_masks["alpha4"],
+        threads=threads,
     )
 
+    if (
+        np.array_equal(alpha_bra, beta_bra)
+        and np.array_equal(alpha_src, beta_src)
+        and flip_masks["alpha2"] == flip_masks["beta2"]
+        and flip_masks["alpha4"] == flip_masks["beta4"]
+    ):
+        beta2, beta4 = alpha2, alpha4
+    else:
+        beta2, beta4 = _build_tile_flip_csr_pair(
+            beta_bra,
+            beta_src,
+            flip_masks["beta2"],
+            flip_masks["beta4"],
+            threads=threads,
+        )
+
     return {
-        "alpha2": _build_tile_flip_csr_hybrid(
-            alpha_bra, alpha_src, flip_masks["alpha2"], 2, alpha_ht, threads=threads
-        ),
-        "alpha4": _build_tile_flip_csr_hybrid(
-            alpha_bra, alpha_src, flip_masks["alpha4"], 4, alpha_ht, threads=threads
-        ),
-        "beta2": _build_tile_flip_csr_hybrid(
-            beta_bra, beta_src, flip_masks["beta2"], 2, beta_ht, threads=threads
-        ),
-        "beta4": _build_tile_flip_csr_hybrid(
-            beta_bra, beta_src, flip_masks["beta4"], 4, beta_ht, threads=threads
-        ),
+        "alpha2": alpha2,
+        "alpha4": alpha4,
+        "beta2": beta2,
+        "beta4": beta4,
     }
 
 

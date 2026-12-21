@@ -450,3 +450,152 @@ def tile_has_popcount_words(
                     break
 
     return found_mv[0] != 0
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def build_tile_flip_csr_dense_pair(
+    np.uint64_t[::1] bra,
+    np.uint64_t[::1] src,
+    int nthreads,
+):
+    """Build both pc=2 and pc=4 CSR tables in a single dense sweep."""
+    cdef Py_ssize_t n_bra = bra.shape[0]
+    cdef Py_ssize_t n_src = src.shape[0]
+    cdef Py_ssize_t r, s, pos2, pos4, nnz2, nnz4
+    cdef unsigned long long b, x, xx
+    cdef int cnt2, cnt4, pc
+    cdef np.int64_t run2 = 0, run4 = 0
+    cdef np.int64_t[::1] mv_ptr2, mv_ptr4
+    cdef np.int32_t[::1] mv_j2, mv_j4, counts2, counts4
+    cdef np.uint8_t[::1] mv_2p0, mv_2p1, mv_2p2, mv_2p3
+    cdef np.uint8_t[::1] mv_4p0, mv_4p1, mv_4p2, mv_4p3
+
+    checked_index[np.int32_t](n_src)
+    checked_multiply(checked_add(n_bra, 1), sizeof(np.int64_t))
+    ptr2_arr = np.zeros(
+        checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64
+    )
+    ptr4_arr = np.zeros(
+        checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64
+    )
+
+    if n_bra == 0 or n_src == 0:
+        return _empty_payload(ptr2_arr), _empty_payload(ptr4_arr)
+
+    if nthreads < 1:
+        nthreads = 1
+
+    mv_ptr2 = ptr2_arr
+    mv_ptr4 = ptr4_arr
+    counts2_arr = np.empty(n_bra, dtype=np.int32)
+    counts4_arr = np.empty(n_bra, dtype=np.int32)
+    counts2 = counts2_arr
+    counts4 = counts4_arr
+
+    for r in prange(n_bra, nogil=True, schedule="guided", num_threads=nthreads):
+        b = bra[r]
+        cnt2 = 0
+        cnt4 = 0
+
+        for s in range(n_src):
+            pc = __builtin_popcountll(src[s] ^ b)
+
+            if pc == 2:
+                cnt2 = cnt2 + 1
+            elif pc == 4:
+                cnt4 = cnt4 + 1
+
+        counts2[r] = cnt2
+        counts4[r] = cnt4
+
+    for r in range(n_bra):
+        mv_ptr2[r] = run2
+        run2 = checked_index[np.int64_t](checked_add(run2, counts2[r]))
+        mv_ptr4[r] = run4
+        run4 = checked_index[np.int64_t](checked_add(run4, counts4[r]))
+
+    mv_ptr2[n_bra] = run2
+    mv_ptr4[n_bra] = run4
+    nnz2 = run2
+    nnz4 = run4
+
+    if nnz2 == 0 and nnz4 == 0:
+        return _empty_payload(ptr2_arr), _empty_payload(ptr4_arr)
+
+    if nnz2 > 0:
+        checked_multiply(nnz2, sizeof(np.int32_t) + 4 * sizeof(np.uint8_t))
+        j2_arr = np.empty(nnz2, dtype=np.int32)
+        p20_arr = np.empty(nnz2, dtype=np.uint8)
+        p21_arr = np.empty(nnz2, dtype=np.uint8)
+        p22_arr = np.zeros(nnz2, dtype=np.uint8)
+        p23_arr = np.zeros(nnz2, dtype=np.uint8)
+    else:
+        j2_arr = np.zeros(1, dtype=np.int32)
+        p20_arr = np.zeros(1, dtype=np.uint8)
+        p21_arr = np.zeros(1, dtype=np.uint8)
+        p22_arr = np.zeros(1, dtype=np.uint8)
+        p23_arr = np.zeros(1, dtype=np.uint8)
+
+    if nnz4 > 0:
+        checked_multiply(nnz4, sizeof(np.int32_t) + 4 * sizeof(np.uint8_t))
+        j4_arr = np.empty(nnz4, dtype=np.int32)
+        p40_arr = np.empty(nnz4, dtype=np.uint8)
+        p41_arr = np.empty(nnz4, dtype=np.uint8)
+        p42_arr = np.empty(nnz4, dtype=np.uint8)
+        p43_arr = np.empty(nnz4, dtype=np.uint8)
+    else:
+        j4_arr = np.zeros(1, dtype=np.int32)
+        p40_arr = np.zeros(1, dtype=np.uint8)
+        p41_arr = np.zeros(1, dtype=np.uint8)
+        p42_arr = np.zeros(1, dtype=np.uint8)
+        p43_arr = np.zeros(1, dtype=np.uint8)
+
+    mv_j2 = j2_arr
+    mv_2p0 = p20_arr
+    mv_2p1 = p21_arr
+    mv_j4 = j4_arr
+    mv_4p0 = p40_arr
+    mv_4p1 = p41_arr
+    mv_4p2 = p42_arr
+    mv_4p3 = p43_arr
+
+    for r in prange(n_bra, nogil=True, schedule="guided", num_threads=nthreads):
+        b = bra[r]
+        pos2 = mv_ptr2[r]
+        pos4 = mv_ptr4[r]
+
+        for s in range(n_src):
+            x = src[s] ^ b
+            pc = __builtin_popcountll(x)
+
+            if pc == 2:
+                mv_j2[pos2] = <np.int32_t>s
+                xx = x
+                mv_2p0[pos2] = <np.uint8_t>__builtin_ctzll(xx)
+                xx = xx & (xx - 1)
+                mv_2p1[pos2] = <np.uint8_t>__builtin_ctzll(xx)
+                pos2 = pos2 + 1
+            elif pc == 4:
+                mv_j4[pos4] = <np.int32_t>s
+                xx = x
+                mv_4p0[pos4] = <np.uint8_t>__builtin_ctzll(xx)
+                xx = xx & (xx - 1)
+                mv_4p1[pos4] = <np.uint8_t>__builtin_ctzll(xx)
+                xx = xx & (xx - 1)
+                mv_4p2[pos4] = <np.uint8_t>__builtin_ctzll(xx)
+                xx = xx & (xx - 1)
+                mv_4p3[pos4] = <np.uint8_t>__builtin_ctzll(xx)
+                pos4 = pos4 + 1
+
+    if nnz2 > 0:
+        res2 = (ptr2_arr, j2_arr, p20_arr, p21_arr, p22_arr, p23_arr)
+    else:
+        res2 = _empty_payload(ptr2_arr)
+
+    if nnz4 > 0:
+        res4 = (ptr4_arr, j4_arr, p40_arr, p41_arr, p42_arr, p43_arr)
+    else:
+        res4 = _empty_payload(ptr4_arr)
+
+    return res2, res4

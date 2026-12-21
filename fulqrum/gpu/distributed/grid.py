@@ -334,8 +334,13 @@ def discover_sources(
         threads,
     )
     reference = None
-    if grid.size <= cross_check_max_ranks:
+
+    if (
+        grid.size <= cross_check_max_ranks
+        and max(len(alpha_strings), len(beta_strings)) <= 4096
+    ):
         reference = _scan(scan, [scan.item(source) for source in range(grid.size)])
+
     sources = _row_and_column_sources(scan)
     sources.update(_mixed_sources(scan, comms))
     error = None if reference is None else _cross_check_error(sources, reference)

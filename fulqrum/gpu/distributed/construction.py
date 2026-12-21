@@ -14,8 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .hash_utils import _build_hash_table_simple
-from .tile_discovery import _build_tile_flip_csr_hybrid, _empty_csr_table
+from .tile_discovery import _build_tile_flip_csr_pair, _empty_csr_table
 
 
 def _build_axis_connection_tables(
@@ -31,16 +30,7 @@ def _build_axis_connection_tables(
         empty = _empty_csr_table(n_bra)
         return {"csr2": empty, "csr4": empty}
 
-    src_ht = (
-        _build_hash_table_simple(src_vals.astype(np.uint64))
-        if np.ndim(src_vals) == 1
-        else None
+    csr2, csr4 = _build_tile_flip_csr_pair(
+        bra_vals, src_vals, masks_2, masks_4, threads=threads
     )
-    return {
-        "csr2": _build_tile_flip_csr_hybrid(
-            bra_vals, src_vals, masks_2, 2, src_ht, threads=threads
-        ),
-        "csr4": _build_tile_flip_csr_hybrid(
-            bra_vals, src_vals, masks_4, 4, src_ht, threads=threads
-        ),
-    }
+    return {"csr2": csr2, "csr4": csr4}
