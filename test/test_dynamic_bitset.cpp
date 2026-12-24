@@ -21,7 +21,7 @@
 #include <sstream>
 #include <unordered_set>
 
-using Bits = DynamicBitset<std::size_t>;
+using Bits = DynamicBitset<std::size_t, std::size_t>; // need 2nd size_t arg here since default is width_t
 using BoostBits = boost::dynamic_bitset<std::size_t>;
 
 namespace

@@ -1962,7 +1962,7 @@ private:
     size_type _num_buckets;
     size_type _num_filled;
     size_type _last;
-    DynamicBitset<size_t> _bucket_occupancy;
+    DynamicBitset<size_t, size_t> _bucket_occupancy; // This needs the 2nd size_t arg because default is width_t
 #if EMH_HIGH_LOAD
     size_type _ehead;
 #endif

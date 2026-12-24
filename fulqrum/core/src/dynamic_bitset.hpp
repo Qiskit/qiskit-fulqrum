@@ -30,8 +30,9 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "constants.hpp"
 
-template <typename Block = std::size_t>
+template <typename Block = std::size_t, typename Width = width_t>
 class DynamicBitset
 {
     static_assert(std::is_unsigned<Block>::value, "Block must be an unsigned integer type.");
@@ -39,7 +40,7 @@ class DynamicBitset
 
 public:
     using block_type = Block;
-    using size_type = std::size_t;
+    using size_type = Width;
 
     static constexpr size_type bits_per_block = sizeof(Block) * CHAR_BIT;
     static constexpr size_type npos = static_cast<size_type>(-1);
@@ -162,7 +163,7 @@ public:
     {
         if(pos > text.size())
             throw std::out_of_range("DynamicBitset: string position is out of range.");
-        const size_type length = std::min(count, text.size() - pos);
+        const size_type length = std::min(count, static_cast<size_type>(text.size() - pos));
         m_num_bits = num_bits == npos ? length : num_bits;
         m_bits.assign(blocks_for(m_num_bits), Block(0));
         const size_type used = std::min(length, m_num_bits);
@@ -738,11 +739,12 @@ private:
     size_type m_num_bits = 0;
 };
 
-template <typename Block>
-constexpr typename DynamicBitset<Block>::size_type DynamicBitset<Block>::bits_per_block;
+template <typename Block, typename Width>
+constexpr typename DynamicBitset<Block, Width>::size_type DynamicBitset<Block, Width>::bits_per_block;
 
-template <typename Block>
-constexpr typename DynamicBitset<Block>::size_type DynamicBitset<Block>::npos;
+
+template <typename Block, typename Width>
+constexpr typename DynamicBitset<Block, Width>::size_type DynamicBitset<Block, Width>::npos;
 
 /**
  * The same as Boosts to_string.
@@ -750,8 +752,8 @@ constexpr typename DynamicBitset<Block>::size_type DynamicBitset<Block>::npos;
  * @param bits The bitset.
  * @param text The output string. The function replaces its content.
  */
-template <typename Block>
-inline void to_string(const DynamicBitset<Block>& bits, std::string& text)
+template <typename Block, typename Width>
+inline void to_string(const DynamicBitset<Block, Width>& bits, std::string& text)
 {
     text.assign(bits.size(), '0');
     for(std::size_t bit = 0; bit < bits.size(); bit++)
@@ -761,8 +763,8 @@ inline void to_string(const DynamicBitset<Block>& bits, std::string& text)
     }
 }
 
-template <typename Block>
-inline void swap(DynamicBitset<Block>& a, DynamicBitset<Block>& b) noexcept
+template <typename Block, typename Width>
+inline void swap(DynamicBitset<Block, Width>& a, DynamicBitset<Block, Width>& b) noexcept
 {
     a.swap(b);
 }
@@ -772,10 +774,10 @@ namespace std
 /**
  * Hashes the size and all blocks of a bitset.
  */
-template <typename Block>
-struct hash<DynamicBitset<Block>>
+template <typename Block, typename Width>
+struct hash<DynamicBitset<Block, Width>>
 {
-    std::size_t operator()(const DynamicBitset<Block>& bits) const noexcept
+    std::size_t operator()(const DynamicBitset<Block, Width>& bits) const noexcept
     {
         std::uint64_t value = 0x9e3779b97f4a7c15ULL ^ bits.size();
         for(const Block block : bits.m_bits)
