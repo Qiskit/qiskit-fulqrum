@@ -42,6 +42,10 @@ extern "C"
             return sizeof(FsRuns);
         case kFsRdm:
             return sizeof(FsRdm);
+        case kFsKeyBatch:
+            return sizeof(FsKeyBatch);
+        case kFsPairTables:
+            return sizeof(FsPairTables);
         default:
             return 0;
         }

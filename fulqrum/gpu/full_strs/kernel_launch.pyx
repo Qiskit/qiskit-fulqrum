@@ -97,6 +97,66 @@ cdef extern from "../kernels/full_strs/params.hpp":
         int32_t num_orbitals
         int32_t half
 
+    cdef struct FsMember:
+        int32_t row
+        uint32_t orbitals
+
+    cdef struct FsKeyBatch:
+        const int64_t* alpha_start
+        const uint32_t* alpha_words
+        const int64_t* beta_start
+        const uint64_t* beta_words
+        const int32_t* string_start
+        const int32_t* strings
+        const uint16_t* orbitals
+        const uint32_t* word_start
+        const int64_t* cell_start
+        const int32_t* beta_string_start
+        const int32_t* beta_strings
+        const uint16_t* beta_orbitals
+        const int32_t* beta_keys
+        int32_t* word_key
+        int32_t* block_string
+        uint64_t* seen
+        uint64_t* shared
+        int32_t* first_shared
+        int32_t* cell_dets
+        uint16_t* dets
+        void* masks
+        int32_t* found
+        int32_t* found_size
+        int32_t* groups
+        void* scan_scratch
+        int32_t* offsets
+        FsMember* members
+        int32_t* counters
+        uint64_t* key_groups
+        uint64_t* key_members
+        uint64_t scan_scratch_bytes
+        int64_t first_key
+        int64_t num_keys
+        int64_t num_cells
+        int64_t num_words
+        int64_t max_shared
+        int64_t num_groups
+        int32_t cls
+        int32_t keys_per_beta
+        int32_t wide_masks
+        int32_t wide_orbitals
+
+    cdef struct FsPairTables:
+        const double* singles
+        const double* doubles
+        const double* mixed
+        const uint64_t* alpha_strings
+        const uint64_t* beta_strings
+        uint64_t alpha_reference[2]
+        uint64_t beta_reference[2]
+        int64_t opposite_offset
+        int32_t num_orbitals
+        int32_t num_pairs
+        int32_t string_words
+
     cdef enum FsParamStruct:
         kFsKeys
         kFsTables
@@ -105,6 +165,8 @@ cdef extern from "../kernels/full_strs/params.hpp":
         kFsReduce
         kFsRuns
         kFsRdm
+        kFsKeyBatch
+        kFsPairTables
         kFsParamStructCount
 
 
@@ -121,6 +183,10 @@ cdef extern from "../kernels/full_strs/launch.hpp":
                              size_t scratch_bytes, int64_t num_entries, int end_bit, int32_t* sorted_positions,
                              int32_t* run_rows, int32_t* run_counts, int32_t* num_runs, void* stream) nogil
     int fs_launch_gather_runs(const FsRuns* runs, void* stream) nogil
+    int fs_find_groups(const FsKeyBatch* batch, void* stream) nogil
+    int fs_write_groups(const FsKeyBatch* batch, void* stream) nogil
+    int fs_multiply_groups(const FsKeyBatch* batch, const FsPairTables* tables, const int32_t* bucket_sizes,
+                           const double* x, double* y, void* stream) nogil
     size_t fs_group_offsets_scratch_bytes(int64_t num_groups)
     int fs_launch_group_offsets(const uint16_t* sizes, int64_t num_groups, int32_t* offsets, void* scratch,
                                 size_t scratch_bytes, void* stream) nogil
@@ -142,6 +208,8 @@ def _check_struct_sizes():
         kFsReduce: sizeof(FsReduce),
         kFsRuns: sizeof(FsRuns),
         kFsRdm: sizeof(FsRdm),
+        kFsKeyBatch: sizeof(FsKeyBatch),
+        kFsPairTables: sizeof(FsPairTables),
     }
     for which, size in sizes.items():
         if fs_param_struct_size(which) != size:
@@ -266,6 +334,99 @@ cdef _launch_groups(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, dict 
             status = fs_launch_groups_binned(&key_struct, &table_struct, &group_struct, <const double*>x, <void*>stream)
     if status != 0:
         raise _launch_error("full-string group kernel", status)
+
+
+cdef FsKeyBatch _key_batch(dict values) except *:
+    """Return the ``FsKeyBatch`` with the given fields; pointers are integer addresses."""
+    cdef FsKeyBatch out
+    memset(&out, 0, sizeof(out))
+    out.alpha_start = <const int64_t*><uintptr_t>values["alpha_start"]
+    out.alpha_words = <const uint32_t*><uintptr_t>values["alpha_words"]
+    out.beta_start = <const int64_t*><uintptr_t>values["beta_start"]
+    out.beta_words = <const uint64_t*><uintptr_t>values["beta_words"]
+    out.string_start = <const int32_t*><uintptr_t>values["string_start"]
+    out.strings = <const int32_t*><uintptr_t>values["strings"]
+    out.orbitals = <const uint16_t*><uintptr_t>values["orbitals"]
+    out.word_start = <const uint32_t*><uintptr_t>values["word_start"]
+    out.cell_start = <const int64_t*><uintptr_t>values["cell_start"]
+    out.beta_string_start = <const int32_t*><uintptr_t>values["beta_string_start"]
+    out.beta_strings = <const int32_t*><uintptr_t>values["beta_strings"]
+    out.beta_orbitals = <const uint16_t*><uintptr_t>values["beta_orbitals"]
+    out.beta_keys = <const int32_t*><uintptr_t>values["beta_keys"]
+    out.word_key = <int32_t*><uintptr_t>values["word_key"]
+    out.block_string = <int32_t*><uintptr_t>values["block_string"]
+    out.seen = <uint64_t*><uintptr_t>values.get("seen", 0)
+    out.shared = <uint64_t*><uintptr_t>values.get("shared", 0)
+    out.first_shared = <int32_t*><uintptr_t>values.get("first_shared", 0)
+    out.cell_dets = <int32_t*><uintptr_t>values.get("cell_dets", 0)
+    out.dets = <uint16_t*><uintptr_t>values.get("dets", 0)
+    out.masks = <void*><uintptr_t>values.get("masks", 0)
+    out.found = <int32_t*><uintptr_t>values.get("found", 0)
+    out.found_size = <int32_t*><uintptr_t>values.get("found_size", 0)
+    out.groups = <int32_t*><uintptr_t>values.get("groups", 0)
+    out.scan_scratch = <void*><uintptr_t>values["scan_scratch"]
+    out.offsets = <int32_t*><uintptr_t>values.get("offsets", 0)
+    out.members = <FsMember*><uintptr_t>values.get("members", 0)
+    out.counters = <int32_t*><uintptr_t>values["counters"]
+    out.key_groups = <uint64_t*><uintptr_t>values.get("key_groups", 0)
+    out.key_members = <uint64_t*><uintptr_t>values.get("key_members", 0)
+    out.scan_scratch_bytes = values["scan_scratch_bytes"]
+    out.first_key = values["first_key"]
+    out.num_keys = values["num_keys"]
+    out.num_cells = values["num_cells"]
+    out.num_words = values["num_words"]
+    out.max_shared = values["max_shared"]
+    out.num_groups = values["num_groups"]
+    out.cls = values["cls"]
+    out.keys_per_beta = values["keys_per_beta"]
+    out.wide_masks = values["wide_masks"]
+    out.wide_orbitals = values["wide_orbitals"]
+    return out
+
+
+def launch_find_groups(dict batch, uintptr_t stream):
+    """Find the groups of a batch of keys; see ``fs_find_groups``."""
+    cdef FsKeyBatch key_batch = _key_batch(batch)
+    cdef int status
+    with nogil:
+        status = fs_find_groups(&key_batch, <void*>stream)
+    if status != 0:
+        raise _launch_error("full-string group search", status)
+
+
+def launch_write_groups(dict batch, uintptr_t stream):
+    """Write the groups that ``launch_find_groups`` found; see ``fs_write_groups``."""
+    cdef FsKeyBatch key_batch = _key_batch(batch)
+    cdef int status
+    with nogil:
+        status = fs_write_groups(&key_batch, <void*>stream)
+    if status != 0:
+        raise _launch_error("full-string group members", status)
+
+
+def launch_multiply_groups(dict batch, dict tables, const int32_t[::1] bucket_sizes, uintptr_t x, uintptr_t y,
+                           uintptr_t stream):
+    """Add the products of the groups that ``launch_write_groups`` wrote; see ``fs_multiply_groups``."""
+    cdef FsKeyBatch key_batch = _key_batch(batch)
+    cdef FsPairTables pair_tables
+    pair_tables.singles = <const double*><uintptr_t>tables["singles"]
+    pair_tables.doubles = <const double*><uintptr_t>tables["doubles"]
+    pair_tables.mixed = <const double*><uintptr_t>tables["mixed"]
+    pair_tables.alpha_strings = <const uint64_t*><uintptr_t>tables["alpha_strings"]
+    pair_tables.beta_strings = <const uint64_t*><uintptr_t>tables["beta_strings"]
+    pair_tables.opposite_offset = tables["opposite_offset"]
+    pair_tables.num_orbitals = tables["num_orbitals"]
+    pair_tables.num_pairs = tables["num_pairs"]
+    pair_tables.string_words = tables["string_words"]
+    for k in range(2):
+        pair_tables.alpha_reference[k] = tables["alpha_reference"][k]
+        pair_tables.beta_reference[k] = tables["beta_reference"][k]
+    cdef int status
+    with nogil:
+        status = fs_multiply_groups(&key_batch, &pair_tables, &bucket_sizes[0], <const double*>x, <double*>y,
+                                    <void*>stream)
+    if status != 0:
+        raise _launch_error("full-string group products", status)
 
 
 def reduce_scratch_bytes(int64_t num_entries, int end_bit):

@@ -390,6 +390,8 @@ FULL_STRS_KERNEL_SOURCES = [
     for name in (
         "diagonal.cu",
         "groups.cu",
+        "find_groups.cu",
+        "multiply_groups.cu",
         "reduce.cu",
         "param_sizes.cu",
         "rdm_groups.cu",

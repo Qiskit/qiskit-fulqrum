@@ -103,6 +103,88 @@ struct FsRdm
     std::int32_t half;
 };
 
+// Group member: determinant row and packed changed orbitals (bits 0-7, 8-14; bit 15 = negative sign).
+struct alignas(8) FsMember
+{
+    std::int32_t row;
+    std::uint32_t orbitals;
+};
+
+// Kernel parameters for one batch of keys in a single group class.
+// A cell pairs one key with one opposite-spin string; a shared cell has >=2 determinants.
+struct FsKeyBatch
+{
+    // Determinant bitmaps. Each alpha word is 3 uint32s: (low bits, high bits, prefix det count).
+    const std::int64_t* alpha_start;
+    const std::uint32_t* alpha_words;
+    const std::int64_t* beta_start;
+    const std::uint64_t* beta_words;
+
+    // The keys of the class. The mixed class uses the alpha single keys.
+    const std::int32_t* string_start;
+    const std::int32_t* strings;
+    const std::uint16_t* orbitals;
+    const std::uint32_t* word_start;
+    const std::int64_t* cell_start;
+
+    // The beta single keys, for the mixed class.
+    const std::int32_t* beta_string_start;
+    const std::int32_t* beta_strings;
+    const std::uint16_t* beta_orbitals;
+    const std::int32_t* beta_keys;
+
+    // Scratch buffers.
+    std::int32_t* word_key;
+    std::int32_t* block_string;
+    std::uint64_t* seen;
+    std::uint64_t* shared;
+    std::int32_t* first_shared;
+    std::int32_t* cell_dets;
+    std::uint16_t* dets;
+    void* masks;
+    std::int32_t* found;
+    std::int32_t* found_size;
+    std::int32_t* groups;
+    void* scan_scratch;
+
+    // Results.
+    std::int32_t* offsets;
+    FsMember* members;
+    std::int32_t* counters;
+    std::uint64_t* key_groups;
+    std::uint64_t* key_members;
+
+    std::uint64_t scan_scratch_bytes;
+    std::int64_t first_key;
+    std::int64_t num_keys;
+    std::int64_t num_cells;
+    std::int64_t num_words;
+    std::int64_t max_shared;
+    std::int64_t num_groups;
+    std::int32_t cls;
+    std::int32_t keys_per_beta;
+    std::int32_t wide_masks;
+    std::int32_t wide_orbitals; // Nonzero if a double key changes an orbital from 64 on.
+};
+
+// Unsigned matrix-element tables for group pairs (member parity signs applied in the kernel).
+struct FsPairTables
+{
+    // [spin][pair]: reference value followed by per-orbital deltas for alpha then beta differences.
+    const double* singles;
+    const double* doubles; // [spin][pair_i][pair_j]
+    const double* mixed; // [plane][beta_pair][alpha_pair]
+    const std::uint64_t* alpha_strings; // string_words per string.
+    const std::uint64_t* beta_strings;
+    std::uint64_t alpha_reference[2];
+    std::uint64_t beta_reference[2];
+    // Offset to second plane of `mixed` for opposite-direction (alpha, beta) excitations (0 if equal).
+    std::int64_t opposite_offset;
+    std::int32_t num_orbitals;
+    std::int32_t num_pairs;
+    std::int32_t string_words;
+};
+
 enum FsParamStruct
 {
     kFsKeys = 0,
@@ -112,7 +194,9 @@ enum FsParamStruct
     kFsReduce = 4,
     kFsRuns = 5,
     kFsRdm = 6,
-    kFsParamStructCount = 7
+    kFsKeyBatch = 7,
+    kFsPairTables = 8,
+    kFsParamStructCount = 9
 };
 
 static_assert(sizeof(FsKeys) == 32, "FsKeys layout changed");
@@ -129,3 +213,7 @@ static_assert(sizeof(FsRuns) == 48, "FsRuns layout changed");
 static_assert(alignof(FsRuns) == 8, "FsRuns alignment changed");
 static_assert(sizeof(FsRdm) == 80, "FsRdm layout changed");
 static_assert(alignof(FsRdm) == 8, "FsRdm alignment changed");
+static_assert(sizeof(FsKeyBatch) == 312, "FsKeyBatch layout changed");
+static_assert(alignof(FsKeyBatch) == 8, "FsKeyBatch alignment changed");
+static_assert(sizeof(FsPairTables) == 96, "FsPairTables layout changed");
+static_assert(alignof(FsPairTables) == 8, "FsPairTables alignment changed");

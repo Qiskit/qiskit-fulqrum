@@ -44,6 +44,21 @@ extern "C"
                                 std::size_t scratch_bytes,
                                 void* stream);
 
+    // Finds groups for a key batch, writing total group count and size-bucket counts to `counters`.
+    // If `key_groups != nullptr`, runs a count-only pass updating per-key group/member counts.
+    int fs_find_groups(const FsKeyBatch* batch, void* stream);
+
+    // Buckets groups found by fs_find_groups and writes their `offsets` and `members`.
+    int fs_write_groups(const FsKeyBatch* batch, void* stream);
+
+    // Accumulates group matvec contributions into `y` using `bucket_sizes` (group counts per size bucket).
+    int fs_multiply_groups(const FsKeyBatch* batch,
+                           const FsPairTables* tables,
+                           const std::int32_t* bucket_sizes,
+                           const double* x,
+                           double* y,
+                           void* stream);
+
     std::size_t fs_reduce_scratch_bytes(std::int64_t num_entries, int end_bit);
 
     int fs_launch_reduce(const FsReduce* reduce, void* stream);
