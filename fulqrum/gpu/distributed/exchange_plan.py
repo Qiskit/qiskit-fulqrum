@@ -186,6 +186,40 @@ def check_pairing(comm, steps, name):
     raise_on_every_rank(comm, error)
 
 
+def exchange_log_errors(logs_by_rank):
+    """Return the disagreements between the exchange calls that the ranks logged.
+
+    Each log has one ``(sends, receives)`` entry per call; both are lists of ``(peer, count)``. Call ``i``
+    agrees when every rank made it and each send of ``count`` has a receive of ``count`` on the peer.
+    """
+    sizes = [len(log) for log in logs_by_rank]
+    if len(set(sizes)) > 1:
+        return [f"the ranks made different numbers of exchange calls: {sizes}"]
+    errors = []
+    for call in range(sizes[0] if sizes else 0):
+        wanted = {}
+        for rank, log in enumerate(logs_by_rank):
+            for peer, count in log[call][1]:
+                wanted[(int(peer), rank)] = wanted.get((int(peer), rank), 0) + int(count)
+        for rank, log in enumerate(logs_by_rank):
+            for peer, count in log[call][0]:
+                key = (rank, int(peer))
+                wanted[key] = wanted.get(key, 0) - int(count)
+        errors += [
+            f"call {call}: rank {a} sends rank {b} {abs(left)} values {'fewer' if left > 0 else 'more'} than {b} receives from it"
+            for (a, b), left in sorted(wanted.items())
+            if left != 0
+        ]
+    return errors
+
+
+def check_exchange_log(comm, log, name):
+
+    errors = exchange_log_errors(comm.allgather(log))
+    error = f"{name}: " + "; ".join(errors[:4]) if errors else None
+    raise_on_every_rank(comm, error)
+
+
 def _mixed_window_schedule(
     p_alpha: int,
     p_beta: int,

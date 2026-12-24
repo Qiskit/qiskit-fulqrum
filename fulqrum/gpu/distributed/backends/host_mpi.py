@@ -46,6 +46,16 @@ _HOST_TO_DEVICE = 1
 _DEVICE_TO_HOST = 2
 
 
+def pool_cap(nbytes: int) -> int:
+    """Return the cap on the pinned staging memory of one call: ``nbytes``, at most ``POOL_CAP_BYTES``."""
+    return max(_ALIGN, min(POOL_CAP_BYTES, int(nbytes)))
+
+
+def pinned_bytes() -> int:
+    """Return the pinned bytes the staging pool holds now."""
+    return 0 if _POOL.memory is None else int(_POOL.memory.nbytes)
+
+
 class _Pool:
     def __init__(self):
         self.memory = None
@@ -252,6 +262,7 @@ class _HostMpiBackend(_Backend):
         stream=None,
         send_pinned=None,
         recv_pinned=None,
+        pool_cap=None,
     ) -> None:
 
         del send_pinned, recv_pinned
@@ -270,9 +281,9 @@ class _HostMpiBackend(_Backend):
             for peer, displ, count in zip(src_ranks, recv_displs, recv_counts)
             if int(count) > 0
         ]
-        self._transfer(comm, sends, receives, stream, 0)
+        self._transfer(comm, sends, receives, stream, 0, pool_cap)
 
-    def _transfer(self, comm, sends, receives, stream, tag) -> None:
+    def _transfer(self, comm, sends, receives, stream, tag, pool_cap=None) -> None:
 
         import cupy  # noqa: PLC0415
 
@@ -303,7 +314,7 @@ class _HostMpiBackend(_Backend):
         lanes = self._lanes(sends, True, piece_bytes) + self._lanes(
             receives, False, piece_bytes
         )
-        memory = self._assign_slots(lanes)
+        memory = self._assign_slots(lanes, POOL_CAP_BYTES if pool_cap is None else int(pool_cap))
         self._progress(comm, lanes, memory, d2h, h2d, tag)
         if stream is not None:
             stream.wait_event(d2h.record())
@@ -493,7 +504,7 @@ class _HostMpiBackend(_Backend):
         return list(lanes.values())
 
     @staticmethod
-    def _assign_slots(lanes):
+    def _assign_slots(lanes, cap):
 
         import cupy  # noqa: PLC0415
 
@@ -508,7 +519,7 @@ class _HostMpiBackend(_Backend):
             for lane in device:
                 if (
                     counts[id(lane)] < len(lane.pieces)
-                    and used + capacity[id(lane)] <= POOL_CAP_BYTES
+                    and used + capacity[id(lane)] <= cap
                 ):
                     counts[id(lane)] += 1
                     used += capacity[id(lane)]

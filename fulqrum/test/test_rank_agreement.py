@@ -213,3 +213,67 @@ def test_device_selection_error_on_one_rank_raises_on_every_rank():
         "cudaErrorInvalidDevice: invalid device ordinal"
     )
     assert run_ranks(LocalComm.create(2, timeout=10.0), body) == [text] * 2
+
+
+class _AbortComm(_FakeComm):
+    def __init__(self):
+        super().__init__([None])
+        self.aborted = []
+
+    def Get_size(self):  # noqa: N802
+        return 2
+
+    def Get_rank(self):  # noqa: N802
+        return 0
+
+    def Abort(self, code):  # noqa: N802
+        self.aborted.append(code)
+
+
+def test_a_local_error_in_a_step_with_exchanges_aborts_the_job():
+    comm = _AbortComm()
+    with pytest.raises(RuntimeError):
+        run_on_every_rank(comm, "step", _raise(RuntimeError("local")), abort_on_error=True)
+    assert comm.aborted == [1]
+
+
+def test_an_error_all_ranks_raised_together_does_not_abort():
+    comm = _AbortComm()
+
+    def function():
+        run_on_every_rank(_FakeComm([("ValueError", "bad")]), "inner", lambda: 1)
+
+    with pytest.raises(ValueError, match="inner failed"):
+        run_on_every_rank(comm, "outer", function, abort_on_error=True)
+    assert comm.aborted == []
+
+
+def test_without_the_flag_a_local_error_does_not_abort():
+    comm = _AbortComm()
+    with pytest.raises(RuntimeError):
+        run_on_every_rank(comm, "step", _raise(RuntimeError("local")))
+    assert comm.aborted == []
+
+
+def test_a_failing_agreement_chains_the_local_error_and_names_it_on_stderr(capsys):
+    from fulqrum.gpu.distributed.rank_agreement import run_on_every_rank  # noqa: PLC0415
+
+    class BrokenComm:
+        def Get_rank(self):
+            return 3
+
+        def Get_size(self):
+            return 1
+
+        def allgather(self, value):
+            raise RuntimeError("the group is gone")
+
+    def fails():
+        raise ValueError("local failure text")
+
+    with pytest.raises(RuntimeError, match="the group is gone") as raised:
+        run_on_every_rank(BrokenComm(), "the step", fails)
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert "local failure text" in str(raised.value.__cause__)
+    err = capsys.readouterr().err
+    assert "rank 3: the step failed locally with ValueError: local failure text" in err

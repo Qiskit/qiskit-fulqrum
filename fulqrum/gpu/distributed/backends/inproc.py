@@ -18,6 +18,10 @@ import numpy as np
 from .._collective import BACKEND_INPROC, _Backend
 
 
+REDUCE_CHUNK_ELEMENTS = 8 << 20
+"""Elements of the one temporary that ``allreduce_device`` sums in; the buffers are reduced in pieces of this size."""
+
+
 class _InProcessBackend(_Backend):
     name = BACKEND_INPROC
     needs_pinned_staging = False
@@ -62,6 +66,32 @@ class _InProcessBackend(_Backend):
                 snapshot.data, snapshot.nbytes, stream=target
             )
         target.synchronize()
+
+    def allreduce_device(self, buf_dev, op, comm) -> None:
+
+        import cupy  # noqa: PLC0415
+
+        if getattr(op, "name", None) != "SUM":
+            raise NotImplementedError(
+                f"the in-process backend sums device arrays only, got the operation {op!r}"
+            )
+        cupy.cuda.runtime.deviceSynchronize()
+        parts = [part.reshape(-1) for part in comm.allgather(buf_dev)]
+        here = int(cupy.cuda.Device().id)
+        if any(int(part.device.id) != here for part in parts):
+            comm.Barrier()
+            raise ValueError("the in-process device sum needs every rank's array on the current device")
+        mine = buf_dev.reshape(-1)
+        for start in range(0, mine.size, REDUCE_CHUNK_ELEMENTS):
+            piece = slice(start, min(start + REDUCE_CHUNK_ELEMENTS, mine.size))
+            total = cupy.zeros(piece.stop - piece.start, dtype=mine.dtype)
+            for part in parts:
+                total += part[piece]
+            cupy.cuda.runtime.deviceSynchronize()
+            comm.Barrier()
+            mine[piece] = total
+            cupy.cuda.runtime.deviceSynchronize()
+        comm.Barrier()
 
     def ring_shift_device(
         self,
