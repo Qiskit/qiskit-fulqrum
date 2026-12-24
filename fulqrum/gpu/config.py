@@ -11,6 +11,8 @@
 # that they have been altered from the originals.
 
 
+"""Registry and parser for Fulqrum GPU and distributed PRIMME environment flags."""
+
 from __future__ import annotations
 
 import hashlib
@@ -66,7 +68,6 @@ class Flag:
 
 
 def _flag(name, section, group, kind, default, description, **options):
-
     return Flag(name, SECTIONS[section], group, kind, default, description, **options)
 
 
@@ -171,6 +172,16 @@ FLAGS = (
         auto=True,
         hbm_class="vector",
         auto_text="`0` at tier 0; `1` at tiers 1 and 3 when the diagonal can be factored, otherwise stored",
+    ),
+    _flag(
+        "FQ_MATVEC_WITH_SP_VEC",
+        1,
+        TUNABLE,
+        "choice",
+        "auto",
+        "Use the sparse-vector GPU matvec path when the input vector has few nonzeros (on host-built tiles). `auto` probes large tiles and stops after the first dense vector; `probe` checks every vector; `off` always uses the standard dense-vector matvec. Never truncates input values.",
+        choices=("auto", "probe", "off"),
+        hbm_class="scratch",
     ),
     _flag(
         "FQ_ARM_TABLE_SOURCE",
@@ -664,7 +675,7 @@ FLAGS = (
         TUNABLE,
         "bool",
         True,
-        "With host-backend matvec overlap enabled, start the next correction matvec early while the CPU performs subsequent solver work. Applies to supported GD+k and GD+Olsen configurations with one eigenpair and either clamped Jacobi or no preconditioner.",
+        "With host-backend matvec overlap enabled, start the next correction matvec early while the CPU finishes solver work. Applies to supported GD+k and GD+Olsen solves with one eigenpair and either clamped Jacobi or no preconditioner. When unset, enabled automatically except on small solves where the built-in heuristic suppresses speculation; set `1` or `0` to override.",
     ),
     _flag(
         "FQ_RDM_VERBOSE",
@@ -800,6 +811,14 @@ FLAGS = (
         "",
         "Path to the compatible OpenBLAS ILP64 shared library used by PRIMME. Requires 64-bit integers and the `_64_` BLAS/LAPACK symbol suffix.",
     ),
+    _flag(
+        "FQ_BUILD_GPU_TESTS",
+        8,
+        BUILD,
+        "bool",
+        False,
+        "Build the optional CUDA kernel unit-test shared library (`libfq_kernel_tests.so`) during GPU builds.",
+    ),
 )
 
 REGISTRY = {flag.name: flag for flag in FLAGS}
@@ -812,67 +831,88 @@ NOT_VARIABLES = (
 
 
 def parse_bool(name: str, text: str) -> bool:
-
+    """Parse a boolean environment variable value."""
     value = text.strip().lower()
+
     if value in TRUE_TEXTS:
         return True
+
     if value in FALSE_TEXTS:
         return False
+
     raise ValueError(f"{name}={text!r}: use one of {TRUE_TEXTS + FALSE_TEXTS}")
 
 
 def parse(flag: Flag, text: str) -> Any:
-
+    """Parse and validate a raw text value according to ``flag`` metadata."""
     if flag.auto and text.strip().lower() == AUTO:
         return AUTO
+
     if flag.kind == "bool":
         return parse_bool(flag.name, text)
+
     if flag.kind == "text":
         return text
+
     if flag.kind == "choice":
         value = text.strip().lower()
+
         if value not in flag.choices:
             raise ValueError(f"{flag.name}={text!r}: use one of {flag.choices}")
+
         return value
+
     try:
         value = int(text) if flag.kind == "int" else float(text)
     except ValueError as error:
         raise ValueError(
             f"{flag.name}={text!r}: not a{'n int' if flag.kind == 'int' else ' number'}"
         ) from error
+
     if flag.minimum is not None and value < flag.minimum:
         raise ValueError(f"{flag.name}={text!r}: smaller than {flag.minimum}")
+
     if flag.maximum is not None and value > flag.maximum:
         raise ValueError(f"{flag.name}={text!r}: larger than {flag.maximum}")
+
     return value
 
 
 def read(
     name: str, environ: Optional[Mapping[str, str]] = None, value: Any = None
 ) -> Any:
-
+    """Return an explicit ``value``, the parsed environment setting, or the default."""
     flag = REGISTRY[name]
+
     if value is not None:
         return value
+
     environ = os.environ if environ is None else environ
     text = environ.get(name)
+
     if text is None or text.strip() == "":
         return flag.default
+
     return parse(flag, text)
 
 
 def normalize(flag: Flag, value: Any) -> str:
-
+    """Validate ``value`` against ``flag`` and return its canonical text form."""
     if isinstance(value, bool):
         value = "1" if value else "0"
+
     text = str(value)
     parsed = parse(flag, text)
+
     if parsed == AUTO and flag.auto:
         return AUTO
+
     if flag.kind == "bool":
         return "1" if parsed else "0"
+
     if flag.kind == "choice":
         return parsed
+
     return text.strip() if flag.kind != "text" else text
 
 
@@ -888,7 +928,6 @@ class GpuConfig(MappingABC):
     """
 
     def __init__(self, settings: Mapping[str, str]):
-
         self._settings = dict(settings)
 
     @classmethod
@@ -906,27 +945,29 @@ class GpuConfig(MappingABC):
         """
         environ = os.environ if environ is None else environ
         settings = {}
+
         for flag in FLAGS:
             if flag.group == BUILD:
                 continue
+
             text = environ.get(flag.name)
+
             if text is not None and text.strip() != "":
                 settings[flag.name] = normalize(flag, text)
+
         for name, value in (overrides or {}).items():
             if value is not None:
                 settings[name] = normalize(REGISTRY[name], value)
+
         return cls(settings)
 
     def __getitem__(self, name: str) -> str:
-
         return self._settings[name]
 
     def __iter__(self) -> Iterator[str]:
-
         return iter(self._settings)
 
     def __len__(self) -> int:
-
         return len(self._settings)
 
     def value(self, name: str) -> Any:
@@ -948,7 +989,7 @@ class GpuConfig(MappingABC):
 
 
 def unknown_names(environ: Optional[Mapping[str, str]] = None) -> list:
-
+    """Return sorted ``FQ_*`` / ``FULQRUM_*`` environment names not in ``REGISTRY``."""
     environ = os.environ if environ is None else environ
     return sorted(
         name
@@ -959,8 +1000,9 @@ def unknown_names(environ: Optional[Mapping[str, str]] = None) -> list:
 
 
 def warn_unknown_names(environ: Optional[Mapping[str, str]] = None) -> list:
-
+    """Warn about unrecognized ``FQ_*`` / ``FULQRUM_*`` environment variables."""
     names = unknown_names(environ)
+
     if names:
         warnings.warn(
             f"Unrecognized GPU environment variables will be ignored: {', '.join(names)}. "
@@ -968,4 +1010,5 @@ def warn_unknown_names(environ: Optional[Mapping[str, str]] = None) -> list:
             RuntimeWarning,
             stacklevel=2,
         )
+
     return names

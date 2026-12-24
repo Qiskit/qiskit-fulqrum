@@ -11,6 +11,8 @@
 # that they have been altered from the originals.
 
 
+"""Pack same-sector double excitations into dense FP64 MMA class tiles and CSR residual."""
+
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,6 +23,7 @@ ELEMENT_SCREEN = 1e-14
 TILE_ROWS = 64
 CHUNK = 16
 CHUNK_DOUBLES = CHUNK // 4 * 8 * 32
+NATIVE_MAX_COUNT = 2**31 - 1 - 256
 
 
 @dataclass
@@ -38,22 +41,69 @@ class DoubleClassTables:
 
 
 def _members(xp, classes, items, span):
-
+    """Return unique ``(class_id, item)`` pairs and each edge's index into that table."""
     key = classes * span + items
     unique, inverse = xp.unique(key, return_inverse=True)
     return xp.stack((unique // span, unique % span), axis=1), inverse.reshape(-1)
 
 
 def _cumsum0(xp, counts):
-
+    """Return zero-prefixed cumulative sum of ``counts`` as int64."""
     out = xp.zeros(len(counts) + 1, dtype=xp.int64)
     out[1:] = xp.cumsum(counts)
     return out
 
 
 def double_class_tables(
-    offsets, columns, values, out_strings, src_strings, min_size, xp=np
-) -> DoubleClassTables:
+    offsets,
+    columns,
+    values,
+    out_strings,
+    src_strings,
+    min_size,
+    xp=np,
+    *,
+    unique_edges=False,
+    allow_cupy_fallback=True,
+) -> DoubleClassTables | None:
+    """Pack double-excitation CSR edges into dense MMA class tiles and a CSR residual.
+
+    Duplicate ``(row, col)`` edges are summed unless ``unique_edges=True``.
+    Returns ``None`` if no dense classes meet ``min_size`` or if the native GPU
+    builder declines and ``allow_cupy_fallback=False``.
+    """
+    if xp is not np:
+        native_eligible = (
+            columns.dtype == np.int32
+            and offsets.dtype == np.int64
+            and values.dtype == np.float64
+            and out_strings.dtype == src_strings.dtype == np.uint64
+            and out_strings.shape[1:] in ((), (1,), (2,))
+            and all(
+                array.flags.c_contiguous
+                for array in (offsets, columns, values, out_strings, src_strings)
+            )
+            and max(len(offsets), len(columns), len(src_strings), min_size)
+            <= NATIVE_MAX_COUNT
+            and min_size > 0
+        )
+
+        if native_eligible:
+            from .kernel_launch import build_double_classes
+
+            return build_double_classes(
+                offsets,
+                columns,
+                values,
+                out_strings,
+                src_strings,
+                min_size,
+                ELEMENT_SCREEN,
+                unique_edges,
+            )
+
+        if not allow_cupy_fallback:
+            return None
 
     offsets = xp.asarray(offsets, dtype=xp.int64)
     n_rows = len(offsets) - 1
@@ -64,34 +114,42 @@ def double_class_tables(
     starts = xp.zeros(nnz + 1, dtype=xp.int64)
     xp.add.at(starts, offsets[1:-1], 1)
     rows = xp.cumsum(starts[:nnz])
+    del starts
+
+    # Route non-finite values to the scalar residual rather than FP64 MMA blocks.
     applied = xp.abs(values) > ELEMENT_SCREEN
+    take_idx = xp.flatnonzero(applied & xp.isfinite(values))
+
+    # Group double excitations by the union (N+2-electron) bitstring key.
     keys = (
-        xp.asarray(out_strings, dtype=xp.uint64)[rows]
-        | xp.asarray(src_strings, dtype=xp.uint64)[columns]
+        xp.asarray(out_strings, dtype=xp.uint64)[rows[take_idx]]
+        | xp.asarray(src_strings, dtype=xp.uint64)[columns[take_idx]]
     )
-    ukeys, cls = unique_w(keys, xp=xp)
-    cls = cls.reshape(-1).astype(xp.int64)
-    take = applied & xp.isfinite(values)
-    take_idx = xp.flatnonzero(take)
+    ukeys, inverse = unique_w(keys, xp=xp)
+    t_cls = inverse.reshape(-1).astype(xp.int64, copy=False)
 
     span = max(n_rows, int(columns.max()) + 1 if nnz else 1, 1)
     n_cls = len(ukeys)
+    del keys, ukeys, inverse
+
     if n_cls * span >= 2**62:
         raise OverflowError("class member keys exceed int64")
-    t_cls = cls[take_idx]
+
     row_pairs, row_pos = _members(xp, t_cls, rows[take_idx], span)
     col_pairs, col_pos = _members(xp, t_cls, columns[take_idx], span)
     n_row = xp.bincount(row_pairs[:, 0], minlength=n_cls)
     n_col = xp.bincount(col_pairs[:, 0], minlength=n_cls)
+
     big = (n_row >= min_size) & (n_col >= min_size)
     in_class = xp.zeros(nnz, dtype=bool)
-    in_class[take_idx] = big[t_cls]
+    keep_t = big[t_cls]
+    in_class[take_idx] = keep_t
+
     row_start = _cumsum0(xp, n_row)
     col_start = _cumsum0(xp, n_col)
-
-    r_local = row_pos - row_start[t_cls]
-    c_local = col_pos - col_start[t_cls]
-    keep_t = big[t_cls]
+    row_pos -= row_start[t_cls]
+    col_pos -= col_start[t_cls]
+    del row_start, col_start
 
     kept = xp.flatnonzero(big)
     new_id = -xp.ones(n_cls, dtype=xp.int64)
@@ -99,6 +157,8 @@ def double_class_tables(
     k_rows, k_cols = n_row[kept], n_col[kept]
     row_members = row_pairs[big[row_pairs[:, 0]], 1].astype(xp.int32)
     col_members = col_pairs[big[col_pairs[:, 0]], 1].astype(xp.int32)
+    del row_pairs, col_pairs
+
     k_row_start = _cumsum0(xp, k_rows)[:-1]
     k_col_start = _cumsum0(xp, k_cols)[:-1]
     tiles_per = (k_rows + TILE_ROWS - 1) // TILE_ROWS
@@ -123,9 +183,12 @@ def double_class_tables(
         axis=1,
     ).astype(xp.int32)
 
+    # Pack class edges into 64x16 MMA tiles laid out as 4x(8x8x4) warp fragments.
     e_cls = new_id[t_cls[keep_t]]
-    r = r_local[keep_t]
-    k = c_local[keep_t]
+    r = row_pos[keep_t]
+    k = col_pos[keep_t]
+    del row_pos, col_pos, t_cls
+
     tile = first_tile[e_cls] + r // TILE_ROWS
     rr = r % TILE_ROWS
     pos = (
@@ -138,16 +201,23 @@ def double_class_tables(
     )
     blocks = xp.zeros(max(total, 2), dtype=xp.float64)
 
-    blocks[pos] = values[take_idx][keep_t]
+    packed = values[take_idx[keep_t]]
+
+    if unique_edges:
+        blocks[pos] = packed
+    else:
+        xp.add.at(blocks, pos, packed)
+
+    del packed, pos
 
     resid = xp.flatnonzero(applied & ~in_class)
-
     residual_counts = (
         xp.bincount(rows[resid], minlength=n_rows)
         if len(resid)
         else xp.zeros(n_rows, xp.int64)
     )
     residual_offsets = _cumsum0(xp, residual_counts)
+
     class_edges = int(keep_t.sum())
     issued = int((tiles_per * chunks_per).sum()) * TILE_ROWS * CHUNK
     stats = dict(
@@ -158,8 +228,10 @@ def double_class_tables(
         block_mib=total * 8 / 2**20,
         fill=class_edges / max(issued, 1),
     )
+
     if n_tiles > np.iinfo(np.int32).max or total >= 2**62:
         raise OverflowError("class tables exceed the kernel index range")
+
     return DoubleClassTables(
         blocks=blocks,
         block_offsets=block_offsets,
@@ -175,11 +247,12 @@ def double_class_tables(
 
 
 def sell_from_csr(offsets, columns, values, xp=np, slice_rows=32):
-
+    """Convert a CSR matrix into sliced ELLPACK (SELL) layout with ``slice_rows`` per slice."""
     offsets = xp.asarray(offsets, dtype=xp.int64)
     n_rows = len(offsets) - 1
     lengths = offsets[1:] - offsets[:-1]
     n_slice = (n_rows + slice_rows - 1) // slice_rows
+
     padded = xp.zeros(n_slice * slice_rows, dtype=xp.int64)
     padded[:n_rows] = lengths
     width = (
@@ -188,12 +261,14 @@ def sell_from_csr(offsets, columns, values, xp=np, slice_rows=32):
         else xp.zeros(0, dtype=xp.int64)
     )
     off = _cumsum0(xp, width * slice_rows)
+
     nnz = int(offsets[-1])
     starts = xp.zeros(nnz + 1, dtype=xp.int64)
     xp.add.at(starts, offsets[1:-1], 1)
     rows = xp.cumsum(starts[:nnz])
     k = xp.arange(nnz, dtype=xp.int64) - offsets[rows]
     slot = off[rows // slice_rows] + k * slice_rows + rows % slice_rows
+
     total = max(int(off[-1]), 1)
     sell_columns = xp.zeros(total, dtype=xp.int32)
     sell_values = xp.zeros(total, dtype=xp.float64)

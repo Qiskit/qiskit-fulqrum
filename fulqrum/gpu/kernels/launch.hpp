@@ -20,6 +20,62 @@
 
 extern "C"
 {
+    // Format utilities and tile-connection indexing.
+    int fq_unpack_sell(const std::int64_t* ptr,
+                       const std::int64_t* off,
+                       const int* lengths,
+                       const double* packed,
+                       double* values,
+                       int rows,
+                       const int* columns,
+                       const std::int64_t* other_ptr,
+                       const int* other_columns,
+                       const double* other_values,
+                       int* flags,
+                       void* stream);
+    int fq_rsl_coefficients(const std::int32_t* first,
+                            const std::int32_t* count,
+                            const std::uint64_t* members,
+                            const double* coefficients,
+                            int width,
+                            int orbitals,
+                            int pairs,
+                            int blocks,
+                            double* table,
+                            void* stream);
+    int
+    fq_index_tile(const std::uint64_t* src, int columns, int* slots, unsigned mask, void* stream);
+    int fq_mask_connections(const std::uint64_t* bra,
+                            int rows,
+                            const std::uint64_t* src,
+                            const int* slots,
+                            unsigned mask,
+                            const std::uint64_t* flips,
+                            int count,
+                            int bits,
+                            int weight,
+                            std::int64_t* ptr,
+                            std::int32_t* output,
+                            void* stream);
+    int fq_tile_connections(const std::uint64_t* bra,
+                            const std::uint64_t* src,
+                            int rows,
+                            int columns,
+                            int words,
+                            bool singles,
+                            std::int64_t* ptr2,
+                            std::int64_t* ptr4,
+                            std::int32_t* output,
+                            void* stream);
+
+    // Diagonal evaluation, minimum reduction, and Jacobi preconditioner.
+
+    int fq_launch_diagonal_minimum(const FqTileGeometry* geometry,
+                                   const FqDiagonalTables* tables,
+                                   double* minima,
+                                   std::int64_t* indices,
+                                   int blocks,
+                                   void* stream);
 
     int fq_launch_diagonal(const FqTileGeometry* geometry,
                            const FqVectors* vectors,
@@ -35,6 +91,7 @@ extern "C"
                                            double shift,
                                            void* stream);
 
+    // Same-spin single excitations.
     int fq_launch_alpha_singles_pair(const FqTileGeometry* geometry,
                                      const FqVectors* vectors,
                                      const FqAlphaSinglePairTables* tables,
@@ -55,6 +112,7 @@ extern "C"
                                      const FqBetaSingleDeltaTables* tables,
                                      void* stream);
 
+    // Same-spin double excitations (SELL and dense class tiles).
     int fq_launch_alpha_doubles(const FqTileGeometry* geometry,
                                 const FqVectors* vectors,
                                 const FqAlphaDoubleTables* tables,
@@ -75,6 +133,7 @@ extern "C"
                                       const FqAlphaDoubleClassTables* tables,
                                       void* stream);
 
+    // Cross-spin (alpha-beta) excitations (SELL, direct, clique, LBG, RSL).
     int fq_launch_cross_sell(const FqTileGeometry* geometry,
                              const FqVectors* vectors,
                              const FqCrossSellTables* tables,
@@ -118,6 +177,7 @@ extern "C"
                             const FqCrossRslTables* rsl,
                             void* stream);
 
+    // On-device excitation table builders.
     int fq_launch_build_alpha_doubles(const FqTileGeometry* geometry,
                                       const FqTermTables* terms,
                                       const FqDoublesBuildTables* tables,
@@ -138,6 +198,7 @@ extern "C"
                                      const FqSinglesBuildTables* tables,
                                      void* stream);
 
+    // Error reporting, ABI size checks, and FP64 MMA microbenchmark probe.
     const char* fq_error_name(int status);
 
     std::size_t fq_param_struct_size(int which);

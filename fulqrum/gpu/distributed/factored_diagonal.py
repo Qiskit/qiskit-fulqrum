@@ -14,6 +14,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class SingleEntryStart:
+    """Lightweight representation of a unit-basis distributed initial guess.
+
+    Represents a local vector slice of length ``size`` containing a single ``1``
+    at ``index`` (or all zeros when ``index is None``), avoiding materializing a
+    full initial-guess vector until needed.
+    """
+
+    size: int
+    index: int | None
+
 
 class FactoredDiagonal:
     """This rank's diagonal, applied by the operator's own diagonal kernel.
@@ -24,7 +39,6 @@ class FactoredDiagonal:
     """
 
     def __init__(self, operator, geometry, tables, num_alpha):
-
         self._operator = operator
         self._geometry = tuple(geometry)
         self._tables = tuple(int(t) for t in tables)
@@ -58,3 +72,35 @@ class FactoredDiagonal:
     def materialize(self):
         """Return the diagonal as a new CuPy vector (for example, to find its minimum)."""
         return self._operator.diag_local_device
+
+    def minimum(self):
+        """Return the local minimum and its first index using bounded GPU scratch."""
+        import cupy
+        import numpy as np
+
+        from .kernel_launch import launch_diagonal_minimum
+
+        if not self.size:
+            return float("inf"), None
+
+        blocks = min(4096, (self.size + 255) // 256)
+        minima = cupy.empty(blocks, dtype=cupy.float64)
+        indices = cupy.empty(blocks, dtype=cupy.int64)
+        launch_diagonal_minimum(
+            self._geometry,
+            *self._tables,
+            self._num_alpha,
+            minima.data.ptr,
+            indices.data.ptr,
+            blocks,
+            cupy.cuda.get_current_stream().ptr,
+        )
+
+        values = minima.get()
+        lowest = values.min()
+
+        if not np.isfinite(lowest):
+            raise ValueError("nonfinite Hamiltonian diagonal")
+
+        # Break ties deterministically toward the smallest local index across blocks.
+        return float(lowest), int(indices.get()[values == lowest].min())

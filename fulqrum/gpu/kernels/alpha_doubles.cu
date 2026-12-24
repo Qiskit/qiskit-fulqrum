@@ -18,12 +18,63 @@
 #include "device/edge_stream.cuh"
 #include "device/row_block.cuh"
 #include "device/tile_index.cuh"
+#include "formats/sell.hpp"
 #include "launch.hpp"
 #include "launch_grid.hpp"
 
 namespace
 {
 
+// Unpack SELL-C-sigma values into CSR order (`values`) and validate against `ptr`/`lengths`.
+// `flags` bit 0: row-length mismatch; bit 1: differs from optional `other_*` CSR matrix.
+__global__ void unpack_sell(const std::int64_t* ptr,
+                            const std::int64_t* off,
+                            const int* lengths,
+                            const double* packed,
+                            double* values,
+                            int rows,
+                            const int* columns,
+                            const std::int64_t* other_ptr,
+                            const int* other_columns,
+                            const double* other_values,
+                            int* flags)
+{
+    const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if(row >= unsigned(rows))
+    {
+        return;
+    }
+
+    if(ptr[row + 1] - ptr[row] != lengths[row])
+    {
+        atomicOr(flags, 1);
+        return;
+    }
+
+    bool different = other_ptr && ptr[row + 1] != other_ptr[row + 1];
+    constexpr int width = fq::sell::kSliceRows;
+    auto slot = off[row / width] + row % width;
+
+    for(auto edge = ptr[row]; edge < ptr[row + 1]; ++edge, slot += width)
+    {
+        const double value = packed[slot];
+        values[edge] = value;
+
+        if(other_values && (other_values[edge] != value || columns[edge] != other_columns[edge]))
+        {
+            different = true;
+        }
+    }
+
+    if(different)
+    {
+        atomicOr(flags, 2);
+    }
+}
+
+// Alpha-alpha double excitations: each thread owns one bra alpha index across K beta rows,
+// reusing each SELL edge's matrix element across all K beta rows with 1-step edge prefetching.
 template <int K, int MIN_BLOCKS, bool IDENTITY_SLOT, bool GROUPED>
 __global__ void __launch_bounds__(fq::launch::kArmThreads, MIN_BLOCKS)
     alpha_doubles_kernel(const FqTileGeometry geometry,
@@ -33,30 +84,38 @@ __global__ void __launch_bounds__(fq::launch::kArmThreads, MIN_BLOCKS)
     const int n_a = geometry.a_stop - geometry.a_start;
     const int n_b = geometry.b_stop - geometry.b_start;
     std::int64_t block_x = blockIdx.x, block_y = fq::device::block_row();
+
     if(GROUPED)
     {
         const fq::device::BlockXY xy =
             fq::device::grouped_block((n_a + blockDim.x - 1) / blockDim.x,
                                       (std::int64_t(n_b) + K - 1) / K,
                                       tables.block_group);
+
         if(!xy.valid)
         {
             return;
         }
+
         block_x = xy.x;
         block_y = xy.y;
     }
+
     const int a_gpu = int(block_x * blockDim.x + threadIdx.x);
     const int a = geometry.a_start + a_gpu;
+
     if(a >= geometry.a_stop)
     {
         return;
     }
+
     const int first_row = int(block_y * K);
+
     if(first_row >= n_b)
     {
         return;
     }
+
     int beta_slot[K];
 #pragma unroll
     for(int k = 0; k < K; ++k)
@@ -64,15 +123,18 @@ __global__ void __launch_bounds__(fq::launch::kArmThreads, MIN_BLOCKS)
         const int row = first_row + k;
         beta_slot[k] = row < n_b ? __ldg(vectors.beta_src_slot + geometry.b_start + row) : -1;
     }
+
     const fq::device::SellRow sell =
         fq::device::SellRow::at(tables.sell_offsets, tables.sell_lengths, a);
     fq::device::RowAccumulator<K> rows;
+
     if(sell.length > 0)
     {
         const std::int64_t slot = sell.slot(0);
         int column = __ldg(tables.sell_columns + slot);
         double value = __ldg(tables.values + slot);
         int alpha_slot = IDENTITY_SLOT ? column : __ldg(vectors.alpha_src_slot + column);
+
         for(int edge = 0; edge < sell.length; ++edge)
         {
             const bool more = edge + 1 < sell.length;
@@ -82,6 +144,7 @@ __global__ void __launch_bounds__(fq::launch::kArmThreads, MIN_BLOCKS)
             const int next_alpha_slot =
                 more ? (IDENTITY_SLOT ? next_column : __ldg(vectors.alpha_src_slot + next_column))
                      : -1;
+
             if(alpha_slot >= 0 && fq::arms::is_applied(value))
             {
 #pragma unroll
@@ -95,15 +158,18 @@ __global__ void __launch_bounds__(fq::launch::kArmThreads, MIN_BLOCKS)
                     }
                 }
             }
+
             column = next_column;
             value = next_value;
             alpha_slot = next_alpha_slot;
         }
     }
+
 #pragma unroll
     for(int k = 0; k < K; ++k)
     {
         const int row = first_row + k;
+
         if(row < n_b)
         {
             rows.flush(k, vectors.out_local + fq::device::tile_index(row, n_a, a_gpu));
@@ -118,15 +184,18 @@ void launch_order(const FqTileGeometry& geometry,
                   const cudaStream_t stream)
 {
     const int threads = geometry.threads_per_block;
+
     if(tables.block_group >= 1)
     {
-        const long long n_x = (geometry.a_stop - geometry.a_start + threads - 1) / threads;
+        const long long n_x =
+            (static_cast<long long>(geometry.a_stop) - geometry.a_start + threads - 1) / threads;
         const long long n_y =
             (static_cast<long long>(geometry.b_stop) - geometry.b_start + K - 1) / K;
         alpha_doubles_kernel<K, MIN_BLOCKS, IDENTITY_SLOT, true>
             <<<fq::launch::linear_grid(n_x * n_y), threads, 0, stream>>>(geometry, vectors, tables);
         return;
     }
+
     alpha_doubles_kernel<K, MIN_BLOCKS, IDENTITY_SLOT, false>
         <<<fq::launch::beta_row_block_grid<K>(geometry), threads, 0, stream>>>(
             geometry, vectors, tables);
@@ -167,6 +236,39 @@ void launch_instance(const FqTileGeometry& geometry,
 
 extern "C"
 {
+    int fq_unpack_sell(const std::int64_t* ptr,
+                       const std::int64_t* off,
+                       const int* lengths,
+                       const double* packed,
+                       double* values,
+                       int rows,
+                       const int* columns,
+                       const std::int64_t* other_ptr,
+                       const int* other_columns,
+                       const double* other_values,
+                       int* flags,
+                       void* stream)
+    {
+        if(rows <= 0)
+        {
+            return int(cudaSuccess);
+        }
+
+        unpack_sell<<<(unsigned(rows) + 127) / 128, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            ptr,
+            off,
+            lengths,
+            packed,
+            values,
+            rows,
+            columns,
+            other_ptr,
+            other_columns,
+            other_values,
+            flags);
+
+        return int(cudaGetLastError());
+    }
 
     int fq_launch_alpha_doubles(const FqTileGeometry* geometry,
                                 const FqVectors* vectors,

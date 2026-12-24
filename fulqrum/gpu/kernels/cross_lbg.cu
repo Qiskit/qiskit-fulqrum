@@ -24,12 +24,57 @@ namespace
 
 namespace clique = fq::clique_word;
 
+// Materialize warp-coalesced upper-triangular coefficient tables for mixed RSL blocks:
+// layout is [job][pair_entry][32 lanes] so each lane reads its own clique's coefficients.
+__global__ void rsl_coefficients(const std::int32_t* first,
+                                 const std::int32_t* count,
+                                 const std::uint64_t* members,
+                                 const double* coefficients,
+                                 int width,
+                                 int orbitals,
+                                 int pairs,
+                                 long long jobs,
+                                 double* table)
+{
+    const int lane = threadIdx.x % 32;
+    const int entries = width * (width - 1) / 2;
+
+    for(long long job = (static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+        job < jobs;
+        job += static_cast<long long>(gridDim.x) * blockDim.x / 32)
+    {
+        const int block = job / pairs;
+        const auto base = (job % pairs) * orbitals * orbitals;
+        const bool valid = lane < count[block];
+        const auto offset = (static_cast<long long>(first[block]) + lane) * width;
+        int entry = 0;
+
+        for(int left = 0; left < width; ++left)
+        {
+            for(int right = left + 1; right < width; ++right)
+            {
+                double value = 0;
+
+                if(valid)
+                {
+                    const int row = clique::member_orbital(members[offset + left]);
+                    const int column = clique::member_orbital(members[offset + right]);
+                    value = coefficients[base + row * orbitals + column];
+                }
+
+                table[(job * entries + entry) * 32 + lane] = value;
+                ++entry;
+            }
+        }
+    }
+}
+
 template <int NMAX>
 struct LbgPanel
 {
     static constexpr int kMTiles = (NMAX + 7) / 8;
     static constexpr int kKSteps = NMAX / 4;
-    static constexpr int kKSP = (kKSteps + 1) & ~1;
+    static constexpr int kKSP = (kKSteps + 1) & ~1; // even for double2 vectorized loads
     static constexpr int kRow = 4 * kKSP;
 };
 
@@ -40,21 +85,28 @@ __device__ __forceinline__ void lbg_dmma(double& d0, double& d1, const double a,
                  : "d"(a), "d"(b));
 }
 
+// Pre-check source vector for NaN/Inf so LBG/RSL kernels can bail out before zero-padded
+// DMMA/FMA lanes multiply non-finite inputs by 0.0 and produce spurious NaNs.
 __global__ void __launch_bounds__(256)
     lbg_finite_kernel(const double* __restrict__ source, const long long n, std::int32_t* nonfinite)
 {
     bool bad = false;
+
     for(long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
         i += (long long)gridDim.x * blockDim.x)
     {
         bad |= !isfinite(__ldg(source + i));
     }
+
     if(__syncthreads_or(bad) && threadIdx.x == 0)
     {
         atomicExch(nonfinite, 1);
     }
 }
 
+// Cross-spin LBG (large-bucket GEMM) kernel: one warp per (parent clique, beta edge segment).
+// Each warp loads the parent's coefficient matrix A into registers and streams 8 beta edges per
+// step through m8n8k4 FP64 Tensor Core DMMA, writing swizzled outputs into lbg.out_panel.
 template <int NMAX>
 __global__ void __launch_bounds__(128)
     lbg_kernel(const __grid_constant__ FqTileGeometry geometry,
@@ -69,10 +121,12 @@ __global__ void __launch_bounds__(128)
     const int g = lane >> 2;
     const int t = lane & 3;
     const long long item = (long long)blockIdx.x * 4 + threadIdx.x / 32;
+
     if(item >= (long long)tables.num_parents * lbg.num_segments || __ldg(lbg.nonfinite) != 0)
     {
         return;
     }
+
     const int parent = int(item / lbg.num_segments);
     const int sg = int(item % lbg.num_segments);
     const int parent_id = __ldg(tables.parent_ids + parent);
@@ -87,6 +141,7 @@ __global__ void __launch_bounds__(128)
         k_offset[s] =
             k < count ? clique::member_orbital(__ldg(members + first + k)) * tables.orbitals : -1;
     }
+
     const double* block = tables.coefficients + (long long)__ldg(lbg.segment_pair + sg) *
                                                     tables.orbitals * tables.orbitals;
     double a[MT][KS];
@@ -101,6 +156,7 @@ __global__ void __launch_bounds__(128)
             a[n][s] = (mo >= 0 && k_offset[s] >= 0) ? __ldg(block + k_offset[s] + mo) : 0.0;
         }
     }
+
     const auto* words = reinterpret_cast<const unsigned long long*>(lbg.edge_words);
     const double* panel = tables.panel + (long long)parent * tables.panel_columns * P::kRow + 2 * t;
     double* out = lbg.out_panel + (long long)parent * geometry.n_b_bra * lbg.out_stride + t;
@@ -111,6 +167,7 @@ __global__ void __launch_bounds__(128)
         lo[n] = 8 * n + 2 * t < count;
         hi[n] = 8 * n + 2 * t + 1 < count;
     }
+
     const int end = __ldg(lbg.segment_end + sg);
     int e0 = __ldg(lbg.segment_begin + sg);
     unsigned long long word = e0 + g < end ? __ldg(words + e0 + g) : 0ull;
@@ -125,6 +182,7 @@ __global__ void __launch_bounds__(128)
             b[2 * h + 1] = v.y;
         }
     }
+
     for(; e0 < end; e0 += 8)
     {
         const bool exists = e0 + g < end;
@@ -142,16 +200,21 @@ __global__ void __launch_bounds__(128)
             {
                 lbg_dmma(y[n][0], y[n][1], b[s], a[n][s]);
             }
+
+            // Store DMMA fragments (2*t -> offset 0+t, 2*t+1 -> offset 4+t) for coalesced
+            // atomicAdd; lbg_unpack_kernel inverts this swizzle when scattering to out_local.
             if(exists && lo[n])
             {
                 atomicAdd(orow + 8 * n, __longlong_as_double(__double_as_longlong(y[n][0]) ^ sign));
             }
+
             if(exists && hi[n])
             {
                 atomicAdd(orow + 8 * n + 4,
                           __longlong_as_double(__double_as_longlong(y[n][1]) ^ sign));
             }
         }
+
         {
             const double* row = panel + (long long)clique::tile_word_column(next) * P::kRow;
 #pragma unroll
@@ -162,10 +225,12 @@ __global__ void __launch_bounds__(128)
                 b[2 * h + 1] = v.y;
             }
         }
+
         word = next;
     }
 }
 
+// Unpack swizzled DMMA outputs from lbg.out_panel into vectors.out_local with member output signs.
 __global__ void __launch_bounds__(256)
     lbg_unpack_kernel(const __grid_constant__ FqTileGeometry geometry,
                       const __grid_constant__ FqVectors vectors,
@@ -176,29 +241,36 @@ __global__ void __launch_bounds__(256)
     const long long item = (long long)blockIdx.x * 8 + threadIdx.x / 32;
     const int n_rows = geometry.n_b_bra;
     const int row_blocks = (n_rows + 7) / 8;
+
     if(item >= (long long)tables.num_parents * row_blocks || __ldg(lbg.nonfinite) != 0)
     {
         return;
     }
+
     const int parent = int(item / row_blocks);
     const int r0 = int(item % row_blocks) * 8;
     const int parent_id = __ldg(tables.parent_ids + parent);
     const int first = __ldg(tables.parent_offsets + parent_id);
     const int count = __ldg(tables.parent_offsets + parent_id + 1) - first;
+
     if(lane >= count)
     {
         return;
     }
+
     const unsigned long long member =
         __ldg(reinterpret_cast<const unsigned long long*>(tables.members) + first + lane);
     const long long out_sign = (long long)clique::output_sign_bit(member);
     const int alpha = clique::member_alpha(member);
+    // Invert the m8n8k4 fragment layout: member c in [0, 7] lives at (c & 1) * 4 + (c >> 1).
     const int c = lane & 7;
     const double* yp = lbg.out_panel + (long long)parent * n_rows * lbg.out_stride + (lane & ~7) +
                        (c & 1) * 4 + (c >> 1);
+
     for(int r = r0; r < r0 + 8 && r < n_rows; ++r)
     {
         const double y = yp[(long long)r * lbg.out_stride];
+
         if(y != 0.0)
         {
             atomicAdd(vectors.out_local + (long long)r * geometry.n_a_bra + alpha,
@@ -207,6 +279,7 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+// Pack input amplitudes into [block][panel_row][member k][32 lanes] with member input signs.
 template <int M>
 __global__ void __launch_bounds__(256)
     rsl_pack_kernel(const __grid_constant__ FqTileGeometry geometry,
@@ -215,16 +288,19 @@ __global__ void __launch_bounds__(256)
 {
     const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
     const long long per_block = (long long)rsl.panel_rows * M * 32;
+
     if(i >= (long long)rsl.num_blocks * per_block || __ldg(rsl.nonfinite) != 0)
     {
         return;
     }
+
     const int blk = int(i / per_block);
     const long long rem = i % per_block;
     const int row = int(rem / (M * 32));
     const int k = int((rem / 32) % M);
     const int lane = int(rem % 32);
     double v = 0.0;
+
     if(lane < __ldg(rsl.block_count + blk))
     {
         const unsigned long long w =
@@ -234,9 +310,13 @@ __global__ void __launch_bounds__(256)
                                        clique::member_alpha(w))) ^
             (long long)(w & clique::kSignBit));
     }
+
     rsl.panel[i] = v;
 }
 
+// Small-clique RSL (register-resident lane-parallel) kernel: each lane owns one M-member clique.
+// When MIXED is false, all lanes in a block share lane 0's orbital offsets; when MIXED is true,
+// each lane reads its pre-gathered coefficient from rsl.coef_table.
 template <int M, bool MIXED>
 __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTileGeometry geometry,
                                                   const __grid_constant__ FqVectors vectors,
@@ -246,10 +326,12 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
     const int lane = int(threadIdx.x % 32);
     const long long item = (long long)blockIdx.x * 4 + threadIdx.x / 32;
     const int chunks = (geometry.n_b_bra + rsl.rows_per_job - 1) / rsl.rows_per_job;
+
     if(item >= (long long)rsl.num_blocks * chunks || __ldg(rsl.nonfinite) != 0)
     {
         return;
     }
+
     const int blk = int(item / chunks);
     const int r0 = int(item % chunks) * rsl.rows_per_job;
     const int count = __ldg(rsl.block_count + blk);
@@ -267,6 +349,7 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
         orb[i] = clique::member_orbital(w);
         out_sign[i] = (long long)clique::output_sign_bit(w);
     }
+
     int off[NP];
     {
         int q = 0;
@@ -281,9 +364,11 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
             }
         }
     }
+
     const long long block_size = (long long)rsl.orbitals * rsl.orbitals;
     const auto* words = reinterpret_cast<const unsigned long long*>(rsl.beta_words);
     const double* panel = rsl.panel + (long long)blk * rsl.panel_rows * M * 32 + lane;
+
     for(int b = r0; b < r0 + rsl.rows_per_job && b < geometry.n_b_bra; ++b)
     {
         const int e1 = __ldg(rsl.tasks + 3 * b + 2);
@@ -293,6 +378,7 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
         {
             acc[i] = 0.0;
         }
+
         for(int e = __ldg(rsl.tasks + 3 * b + 1); e < e1; ++e)
         {
             const unsigned long long w = __ldg(words + e);
@@ -308,6 +394,7 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
             {
                 x[i] = __longlong_as_double(__double_as_longlong(__ldg(xs + i * 32)) ^ sign);
             }
+
             int q = 0;
 #pragma unroll
             for(int i = 0; i < M; ++i)
@@ -322,6 +409,7 @@ __global__ void __launch_bounds__(128) rsl_kernel(const __grid_constant__ FqTile
                 }
             }
         }
+
         if(active)
         {
 #pragma unroll
@@ -345,19 +433,23 @@ int launch_lbg_bucket(const FqTileGeometry* geometry,
                       cudaStream_t s)
 {
     const long long items = (long long)tables->num_parents * lbg->num_segments;
+
     if(items <= 0)
     {
         return int(cudaSuccess);
     }
+
     const cudaError_t cleared = cudaMemsetAsync(lbg->out_panel,
                                                 0,
                                                 sizeof(double) * (std::size_t)tables->num_parents *
                                                     geometry->n_b_bra * lbg->out_stride,
                                                 s);
+
     if(cleared != cudaSuccess)
     {
         return int(cleared);
     }
+
     lbg_kernel<NMAX>
         <<<static_cast<unsigned int>((items + 3) / 4), 128, 0, s>>>(*geometry, *tables, *lbg);
     const long long unpack = (long long)tables->num_parents * ((geometry->n_b_bra + 7) / 8);
@@ -378,6 +470,7 @@ int launch_rsl_block(const FqTileGeometry* geometry,
     const long long items = (long long)rsl->num_blocks *
                             ((geometry->n_b_bra + rsl->rows_per_job - 1) / rsl->rows_per_job);
     const unsigned int blocks = static_cast<unsigned int>((items + 3) / 4);
+
     if(rsl->coef_table != nullptr)
     {
         rsl_kernel<M, true><<<blocks, 128, 0, s>>>(*geometry, *vectors, *rsl);
@@ -386,6 +479,7 @@ int launch_rsl_block(const FqTileGeometry* geometry,
     {
         rsl_kernel<M, false><<<blocks, 128, 0, s>>>(*geometry, *vectors, *rsl);
     }
+
     return int(cudaGetLastError());
 }
 
@@ -393,6 +487,33 @@ int launch_rsl_block(const FqTileGeometry* geometry,
 
 extern "C"
 {
+    int fq_rsl_coefficients(const std::int32_t* first,
+                            const std::int32_t* count,
+                            const std::uint64_t* members,
+                            const double* coefficients,
+                            int width,
+                            int orbitals,
+                            int pairs,
+                            int blocks,
+                            double* table,
+                            void* stream)
+    {
+        const long long jobs = static_cast<long long>(blocks) * pairs;
+
+        if(!jobs)
+        {
+            return int(cudaSuccess);
+        }
+
+        const long long grid = (jobs + 7) / 8;
+        rsl_coefficients<<<unsigned(grid < 65535 ? grid : 65535),
+                           256,
+                           0,
+                           static_cast<cudaStream_t>(stream)>>>(
+            first, count, members, coefficients, width, orbitals, pairs, jobs, table);
+
+        return int(cudaGetLastError());
+    }
 
     int fq_launch_lbg_finite(const double* source,
                              const long long n,

@@ -13,6 +13,7 @@
  */
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include "device/tile_index.cuh"
 #include "launch.hpp"
@@ -23,6 +24,8 @@ namespace
 constexpr int kDiagonalThreads = 256;
 constexpr std::int64_t kMaxDiagonalBlocks = 65535 * 32;
 
+// Evaluate diagonal element H(a, b, a, b) either from the materialized tile diagonal
+// or on-the-fly from alpha/beta 1-body + cross-spin Z-factor tables (requires num_alpha <= 64).
 __device__ double diagonal_element(const FqTileGeometry& geometry,
                                    const FqDiagonalTables& tables,
                                    const int a,
@@ -32,14 +35,85 @@ __device__ double diagonal_element(const FqTileGeometry& geometry,
     {
         return tables.diag_local[fq::device::tile_index(b, geometry.n_a_bra, a)];
     }
+
     const std::uint64_t alpha = tables.alpha_strings[geometry.bra_a0 + a];
     double cross = 0.0;
+
     for(int p = 0; p < tables.num_alpha; ++p)
     {
         cross += (1.0 - 2.0 * double((alpha >> p) & 1ull)) *
                  tables.diag_Mb[std::int64_t(p) * geometry.n_b_bra + b];
     }
+
     return tables.diag_alpha[a] + tables.diag_beta[b] + cross;
+}
+
+struct Minimum
+{
+    double value;
+    long long index;
+
+    // Deterministic tie-breaking by smallest flat index.
+    __device__ void consider(double candidate, long long position)
+    {
+        if(candidate < value || (candidate == value && position < index))
+        {
+            value = candidate;
+            index = position;
+        }
+    }
+
+    __device__ void reduce_warp()
+    {
+        for(int step = 16; step; step >>= 1)
+        {
+            const double other = __shfl_down_sync(0xffffffffu, value, step);
+            const long long position = __shfl_down_sync(0xffffffffu, index, step);
+            consider(other, position);
+        }
+    }
+};
+
+// Two-stage warp + shared-memory block reduction for the minimum diagonal element.
+// Non-finite values are mapped to -inf so they win the reduction and alert the host.
+__global__ void diagonal_minimum_kernel(const FqTileGeometry geometry,
+                                        const FqDiagonalTables tables,
+                                        double* minima,
+                                        std::int64_t* indices)
+{
+    const long long count = static_cast<long long>(geometry.n_a_bra) * geometry.n_b_bra;
+    const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
+    Minimum best{CUDART_INF, count};
+
+    for(long long pos = fq::device::thread_column(); pos < count; pos += stride)
+    {
+        const double value = diagonal_element(
+            geometry, tables, int(pos % geometry.n_a_bra), int(pos / geometry.n_a_bra));
+        best.consider(isfinite(value) ? value : -CUDART_INF, pos);
+    }
+
+    best.reduce_warp();
+    __shared__ Minimum warps[kDiagonalThreads / 32];
+
+    if(threadIdx.x % 32 == 0)
+    {
+        warps[threadIdx.x / 32] = best;
+    }
+
+    __syncthreads();
+
+    if(threadIdx.x < 32)
+    {
+        best =
+            threadIdx.x < kDiagonalThreads / 32 ? warps[threadIdx.x] : Minimum{CUDART_INF, count};
+        best.reduce_warp();
+
+        if(threadIdx.x == 0)
+        {
+            minima[blockIdx.x] = best.value;
+            indices[blockIdx.x] = best.index;
+        }
+    }
 }
 
 __global__ void __launch_bounds__(kDiagonalThreads) diagonal_kernel(const FqTileGeometry geometry,
@@ -49,16 +123,19 @@ __global__ void __launch_bounds__(kDiagonalThreads) diagonal_kernel(const FqTile
     const std::int64_t n_a = geometry.a_stop - geometry.a_start;
     const std::int64_t n_b = geometry.b_stop - geometry.b_start;
     const std::int64_t stride = std::int64_t(gridDim.x) * blockDim.x;
+
     for(std::int64_t i = fq::device::thread_column(); i < n_a * n_b; i += stride)
     {
         const int a = geometry.a_start + int(i % n_a);
         const int b = geometry.b_start + int(i / n_a);
         const int a_slot = vectors.alpha_src_slot[a];
         const int b_slot = vectors.beta_src_slot[b];
+
         if(a_slot < 0 || b_slot < 0)
         {
             continue;
         }
+
         const double value =
             diagonal_element(geometry, tables, a, b) *
             vectors.src_in[fq::device::tile_index(b_slot, geometry.n_alpha_src_compact, a_slot)];
@@ -79,6 +156,7 @@ __global__ void __launch_bounds__(kDiagonalThreads)
                                     const double shift)
 {
     const std::int64_t stride = std::int64_t(gridDim.x) * blockDim.x;
+
     for(std::int64_t i = fq::device::thread_column(); i < count; i += stride)
     {
         const std::int64_t j = offset + i;
@@ -95,6 +173,17 @@ __global__ void __launch_bounds__(kDiagonalThreads)
 
 extern "C"
 {
+    int fq_launch_diagonal_minimum(const FqTileGeometry* geometry,
+                                   const FqDiagonalTables* tables,
+                                   double* minima,
+                                   std::int64_t* indices,
+                                   int blocks,
+                                   void* stream)
+    {
+        diagonal_minimum_kernel<<<blocks, kDiagonalThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            *geometry, *tables, minima, indices);
+        return int(cudaGetLastError());
+    }
 
     int fq_launch_diagonal_shifted_inverse(const FqTileGeometry* geometry,
                                            const FqDiagonalTables* tables,
@@ -109,6 +198,7 @@ extern "C"
         {
             return int(cudaSuccess);
         }
+
         const std::int64_t blocks = (count + kDiagonalThreads - 1) / kDiagonalThreads;
         const unsigned int grid =
             static_cast<unsigned int>(blocks < kMaxDiagonalBlocks ? blocks : kMaxDiagonalBlocks);
@@ -131,6 +221,7 @@ extern "C"
         {
             return int(cudaSuccess);
         }
+
         const std::int64_t blocks = (n + kDiagonalThreads - 1) / kDiagonalThreads;
         const unsigned int grid =
             static_cast<unsigned int>(blocks < kMaxDiagonalBlocks ? blocks : kMaxDiagonalBlocks);

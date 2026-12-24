@@ -11,6 +11,8 @@
 # that they have been altered from the originals.
 
 
+"""Host/device CSR and SELL connection tables, HBM accounting, and pair-table builders."""
+
 from __future__ import annotations
 
 import dataclasses
@@ -25,10 +27,9 @@ from ..common.wide import between_parity_w
 from .construction import _build_axis_connection_tables
 from .tile_tables import (
     CROSS_MAX_PAIR,
-    CROSS_PAIR_SHIFT,
-    CROSS_SIGN_SHIFT,
     SELL_MAX_SLOTS,
     SELL_SLICE_ROWS,
+    scatter_sell,
 )
 
 
@@ -43,9 +44,6 @@ class Csr:
 class SinglesSell:
     off: Any
     length: Any
-    j: Any
-    apid: Any
-    asign: Any
     pack: Any
 
 
@@ -67,7 +65,6 @@ class AlphaTables:
     doubles_sell: Optional[DoublesSell] = None
 
     def cross_sector_bytes(self) -> int:
-
         return array_bytes((self.apid, self.asign, self.singles_sell))
 
 
@@ -92,7 +89,6 @@ class SourceTables:
 
     @cached_property
     def launch_view(self) -> dict:
-
         alpha, beta = self.alpha, self.beta
         view = {
             "d_alpha2_ptr": alpha.singles.ptr,
@@ -110,36 +106,44 @@ class SourceTables:
             "d_beta4_ptr": beta.doubles.ptr,
             "d_beta4_j": beta.doubles.j,
         }
+
         for index in range(4):
             view[f"d_alpha4_p{index}"] = alpha.doubles.positions[index]
             view[f"d_beta4_p{index}"] = beta.doubles.positions[index]
+
         sell = alpha.singles_sell
-        for name in ("off", "len", "j", "apid", "asign", "pack"):
+
+        for name in ("off", "len", "pack"):
             field = "length" if name == "len" else name
             view[f"d_alpha2_sell_{name}"] = (
                 None if sell is None else getattr(sell, field)
             )
+
         sell4 = alpha.doubles_sell
         view["d_alpha4_sell_off"] = None if sell4 is None else sell4.off
         view["d_alpha4_sell_len"] = None if sell4 is None else sell4.length
         view["d_alpha4_sell_j"] = None if sell4 is None else sell4.j
+
         for index in range(4):
             view[f"d_alpha4_sell_p{index}"] = (
                 None if sell4 is None else sell4.positions[index]
             )
+
         return view
 
     def arm_cache_lengths(
         self, same_alpha: bool, same_beta: bool, doubles_sell: bool, skip_unread: bool
     ) -> ArmCacheLengths:
-
         doubles = self.alpha.doubles_sell.j if doubles_sell else self.alpha.doubles.j
         aaaa, aa = int(doubles.size), int(self.alpha.singles.j.size)
         bbbb, bb = int(self.beta.doubles.j.size), int(self.beta.singles.j.size)
+
         if skip_unread and not same_beta:
             aaaa = aa = 0
+
         if skip_unread and not same_alpha:
             bbbb = bb = 0
+
         return ArmCacheLengths(aaaa, bbbb, aa, bb)
 
 
@@ -150,14 +154,12 @@ class TileTables:
     sources: dict
 
     def connection_bytes(self) -> int:
-
         return (
             array_bytes((tuple(self.alpha.values()), tuple(self.beta.values())))
             - self.cross_sector_bytes()
         )
 
     def cross_sector_bytes(self) -> int:
-
         return sum(tables.cross_sector_bytes() for tables in self.alpha.values())
 
 
@@ -169,7 +171,6 @@ class TableOptions:
 
 
 def _to_device_csr(csr: Csr, upload_positions: bool) -> Csr:
-
     if upload_positions:
         positions = to_device(csr.positions)
     else:
@@ -181,7 +182,6 @@ def _to_device_csr(csr: Csr, upload_positions: bool) -> Csr:
 def _to_device_doubles_sell(
     sell: DoublesSell | None, upload_positions: bool
 ) -> DoublesSell | None:
-
     if sell is None:
         return None
 
@@ -196,7 +196,6 @@ def _to_device_doubles_sell(
 
 
 def _to_device_alpha(tables: AlphaTables, upload_positions: bool) -> AlphaTables:
-
     if upload_positions:
         return to_device(tables)
 
@@ -211,10 +210,10 @@ def _to_device_alpha(tables: AlphaTables, upload_positions: bool) -> AlphaTables
 
 
 def _to_device_beta(tables: BetaTables, upload_positions: bool) -> BetaTables:
-
     if upload_positions:
         return to_device(tables)
 
+    # Beta singles still require orbital positions on device for cross-sector kernels.
     return BetaTables(
         singles=_to_device_csr(tables.singles, True),
         doubles=_to_device_csr(tables.doubles, False),
@@ -234,7 +233,7 @@ def build_tile_tables(
     threads: int = 1,
     keep_host: bool = False,
 ) -> tuple:
-
+    """Build host connection tables for all peer coordinates and upload them to the GPU."""
     started = time.perf_counter()
     coord_alpha, coord_beta = coords
     host_alpha = {
@@ -242,6 +241,7 @@ def build_tile_tables(
             self_tables["alpha2"], self_tables["alpha4"], alpha_bra, options
         )
     }
+
     for coord in sorted(alpha_peers):
         built = _build_axis_connection_tables(
             alpha_bra,
@@ -249,11 +249,14 @@ def build_tile_tables(
             flip_masks["alpha2"],
             flip_masks["alpha4"],
             threads,
+            gpu=True,
         )
         host_alpha[coord] = alpha_tables(
             built["csr2"], built["csr4"], alpha_bra, options
         )
 
+    # Alias beta tables to matching alpha tables on host and device when bra strings
+    # and flip masks are identical, halving construction work and HBM usage.
     same_bra_masks = (
         np.array_equal(alpha_bra, beta_bra)
         and flip_masks["alpha2"] == flip_masks["beta2"]
@@ -294,11 +297,13 @@ def build_tile_tables(
                 flip_masks["beta2"],
                 flip_masks["beta4"],
                 threads,
+                gpu=True,
             )
             host_beta[coord] = beta_tables(built["csr2"], built["csr4"])
 
     host_seconds = time.perf_counter() - started
     started = time.perf_counter()
+
     alpha = {
         coord: _to_device_alpha(tables, options.upload_positions)
         for coord, tables in host_alpha.items()
@@ -345,7 +350,7 @@ def build_tile_tables(
 def alpha_tables(
     singles: tuple, doubles: tuple, row_alpha, options: TableOptions
 ) -> AlphaTables:
-
+    """Build host ``AlphaTables`` (CSR + SELL layouts and optional factored metadata)."""
     a2_ptr, a2_j, a2_p0, a2_p1 = singles[:4]
     a4_ptr, a4_j, a4_p0, a4_p1, a4_p2, a4_p3 = doubles
     tables = dict(singles=_csr(singles[:4]), doubles=_csr(doubles))
@@ -359,22 +364,24 @@ def alpha_tables(
         pack_positions=options.upload_positions,
     )
     tables["doubles_sell"] = DoublesSell(sell[0], sell[1], sell[2], tuple(sell[3:]))
+
     if options.factored:
         apid, asign = _alpha2_apid_asign(
             a2_ptr, a2_p0, a2_p1, row_alpha, options.num_alpha
         )
         tables["apid"], tables["asign"] = _host(apid, np.int32), _host(asign, np.int8)
         tables["singles_sell"] = SinglesSell(*_alpha2_sell(a2_ptr, a2_j, apid, asign))
+
     return AlphaTables(**tables)
 
 
 def beta_tables(singles: tuple, doubles: tuple) -> BetaTables:
-
+    """Build host ``BetaTables`` from single- and double-excitation CSR tuples."""
     return BetaTables(_csr(singles[:4]), _csr(doubles))
 
 
 def to_device(value):
-
+    """Recursively copy NumPy arrays inside dataclasses and tuples to CuPy device arrays."""
     import cupy  # noqa: PLC0415
 
     if dataclasses.is_dataclass(value):
@@ -385,15 +392,18 @@ def to_device(value):
                 for field in dataclasses.fields(value)
             },
         )
+
     if isinstance(value, tuple):
         return tuple(to_device(item) for item in value)
+
     if isinstance(value, np.ndarray):
         return cupy.asarray(value)
+
     return value
 
 
 def _array_bytes(value, seen: set) -> int:
-
+    """Recursively sum unique array byte sizes, deduplicating aliased device pointers."""
     if value is None:
         return 0
 
@@ -421,12 +431,12 @@ def _array_bytes(value, seen: set) -> int:
 
 
 def array_bytes(value) -> int:
-
+    """Return total unique bytes held by arrays nested in ``value``."""
     return _array_bytes(value, set())
 
 
 def arm_cache_sizes(lengths: ArmCacheLengths, num_alpha: int, num_beta: int) -> dict:
-
+    """Return element counts for each same-sector arm cache array."""
     return dict(
         aaaa=lengths.aaaa,
         bbbb=lengths.bbbb,
@@ -444,19 +454,24 @@ def hbm_fit_error(
     fraction: float,
     pending: Optional[dict] = None,
 ) -> Optional[str]:
-
+    """Check whether predicted (and optional pending) allocations fit in HBM."""
     if pending is None:
         total = sum(predicted.values())
+
         if total <= fraction * free_bytes:
             return None
+
         return (
             f"predicted={total} B exceeds {fraction:.0%} of free_bytes={free_bytes} B "
             f"(total={total_bytes} B). Breakdown: {predicted}."
         )
+
     resident = sum(predicted.values())
     later = sum(pending.values())
+
     if later <= fraction * free_bytes and resident + later <= total_bytes:
         return None
+
     return (
         f"pending={later} B (to allocate) against {fraction:.0%} of "
         f"free_bytes={free_bytes} B, resident={resident} B, "
@@ -467,7 +482,7 @@ def hbm_fit_error(
 def values_on_edges(
     gpu_ptr, gpu_columns, host_offsets, host_columns, host_values
 ) -> np.ndarray:
-
+    """Map host-computed CSR edge values onto the GPU CSR edge order."""
     width = (
         int(
             max(
@@ -485,27 +500,35 @@ def values_on_edges(
         np.asarray(host_values, dtype=np.float64)[order],
     )
     values = np.zeros(gpu_keys.size)
+
     if host_keys.size == 0:
         return values
+
     position = np.minimum(np.searchsorted(host_keys, gpu_keys), host_keys.size - 1)
     matched = host_keys[position] == gpu_keys
+
     if int(np.count_nonzero(matched)) != host_keys.size:
         raise ValueError("a host connection has no GPU connection")
+
     values[matched] = host_values[position[matched]]
     return values
 
 
 def pair_table(factors: np.ndarray, orbitals: int, tolerance: float) -> np.ndarray:
-
+    """Convert direction-symmetric core pair factors into GPU upper-triangular pair order."""
     num_pairs = orbitals * (orbitals - 1) // 2
     table = np.zeros((factors.shape[0], num_pairs))
+
     if num_pairs == 0 or factors.size == 0:
         return table
+
     forward, backward = factors[:, 0::2], factors[:, 1::2]
+
     if np.abs(forward - backward).max() > tolerance * max(np.abs(factors).max(), 1.0):
         raise ValueError(
             "a same-sector cross factor depends on the excitation direction"
         )
+
     gpu, core = _pair_ids(orbitals)
     table[:, gpu] = forward[:, core]
     return table
@@ -515,7 +538,7 @@ PAIR_TABLE_CHUNK_BYTES = 1 << 30
 
 
 def pair_table_rows(num_pairs: int, chunk_bytes: int = PAIR_TABLE_CHUNK_BYTES) -> int:
-
+    """Return the number of rows per chunk to stay within ``chunk_bytes``."""
     return max(1, int(chunk_bytes) // max(1, 8 * 2 * int(num_pairs) * 8))
 
 
@@ -527,45 +550,55 @@ def chunked_pair_table(
     chunk_rows: int,
     transpose: bool = False,
 ) -> np.ndarray:
-
+    """Build a pair table in row chunks to bound peak host memory."""
     num_pairs = orbitals * (orbitals - 1) // 2
     shape = (num_pairs, rows) if transpose else (rows, num_pairs)
     table = np.zeros(shape)
+
     if num_pairs == 0 or rows == 0:
         return table
+
     gpu, core = _pair_ids(orbitals)
     largest = asymmetry = None
+
     for start in range(0, rows, max(1, int(chunk_rows))):
         stop = min(rows, start + max(1, int(chunk_rows)))
         factors = factors_of(start, stop)
         forward, backward = factors[:, 0::2], factors[:, 1::2]
+
         if factors.size and largest is None:
             largest = np.abs(factors).max()
             asymmetry = np.abs(forward - backward).max()
         elif factors.size:
             largest = np.maximum(largest, np.abs(factors).max())
             asymmetry = np.maximum(asymmetry, np.abs(forward - backward).max())
+
         if transpose:
             table[gpu, start:stop] = forward[:, core].T
         else:
             table[start:stop, gpu] = forward[:, core]
+
         del factors, forward, backward
+
     if largest is not None and asymmetry > tolerance * max(largest, 1.0):
         raise ValueError(
             "a same-sector cross factor depends on the excitation direction"
         )
+
     return table
 
 
 def aabb_coefficients(
     cross_sector: np.ndarray, num_alpha: int, num_beta: int
 ) -> np.ndarray:
-
+    """Reorder mixed-spin cross-sector coefficients into flattened ``(beta_pair, alpha_pair)`` order."""
     alpha_pairs = num_alpha * (num_alpha - 1) // 2
     beta_pairs = num_beta * (num_beta - 1) // 2
     coefficients = np.zeros((beta_pairs, alpha_pairs))
+
     if alpha_pairs == 0 or beta_pairs == 0:
         return coefficients.reshape(-1)
+
     alpha_gpu, alpha_core = _pair_ids(num_alpha)
     beta_gpu, beta_core = _pair_ids(num_beta)
     coefficients[np.ix_(beta_gpu, alpha_gpu)] = cross_sector[
@@ -575,7 +608,7 @@ def aabb_coefficients(
 
 
 def _pair_ids(orbitals: int) -> tuple:
-
+    """Return matching ``(gpu_pair_id, core_pair_id)`` index arrays for ``orbitals``."""
     high = np.array([q for q in range(orbitals) for _ in range(q)], dtype=np.int64)
     low = np.array([p for q in range(orbitals) for p in range(q)], dtype=np.int64)
     return low * (2 * orbitals - low - 1) // 2 + (high - low - 1), high * (
@@ -584,14 +617,12 @@ def _pair_ids(orbitals: int) -> tuple:
 
 
 def _row_keys(offsets, columns, width: int) -> np.ndarray:
-
     offsets = np.asarray(offsets, dtype=np.int64)
     rows = np.repeat(np.arange(len(offsets) - 1, dtype=np.int64), np.diff(offsets))
     return rows * width + np.asarray(columns, dtype=np.int64)[: rows.size]
 
 
 def _csr(arrays: tuple) -> Csr:
-
     return Csr(
         _host(arrays[0], np.int64),
         _host(arrays[1], np.int32),
@@ -600,28 +631,32 @@ def _csr(arrays: tuple) -> Csr:
 
 
 def _host(array, dtype) -> np.ndarray:
-
     host = np.ascontiguousarray(array)
+
     if host.dtype != np.dtype(dtype):
         host = host.astype(dtype, copy=False)
+
     return host
 
 
 def _alpha2_apid_asign(a2_ptr, a2_p0, a2_p1, row_alpha_dets, num_alpha):
+    ptr = np.ascontiguousarray(a2_ptr, dtype=np.int64)
+    nnz = int(ptr[-1])
+    p0 = np.asarray(a2_p0, dtype=np.int64)[:nnz]
+    p1 = np.asarray(a2_p1, dtype=np.int64)[:nnz]
 
-    p0 = np.asarray(a2_p0, dtype=np.int64)
-    p1 = np.asarray(a2_p1, dtype=np.int64)
+    if p0.size < nnz or p1.size < nnz:
+        raise ValueError("alpha2 positions shorter than CSR row pointers")
+
     m = np.int64(num_alpha)
     apid = (p0 * (2 * m - p0 - 1) // 2 + (p1 - p0 - 1)).astype(np.int32)
-    ptr = np.ascontiguousarray(a2_ptr, dtype=np.int64)
     counts = np.diff(ptr)
     row = np.repeat(np.arange(len(ptr) - 1, dtype=np.int64), counts)
     a_val = np.asarray(row_alpha_dets, dtype=np.uint64)[row]
     return apid, between_parity_w(a_val, p0, p1)
 
 
-def _sell_layout(ptr, warp=SELL_SLICE_ROWS):
-
+def _sell_slices(ptr, warp=SELL_SLICE_ROWS):
     ptr = np.ascontiguousarray(ptr, dtype=np.int64)
     n_rows = len(ptr) - 1
     row_len = np.diff(ptr)
@@ -631,55 +666,42 @@ def _sell_layout(ptr, warp=SELL_SLICE_ROWS):
     slice_w = padded.reshape(n_slice, warp).max(axis=1)
     off = np.zeros(n_slice + 1, dtype=np.int64)
     off[1:] = np.cumsum(slice_w * warp)
+
     if int(off[-1]) > SELL_MAX_SLOTS:
         raise OverflowError(
             f"SELL layout needs {int(off[-1])} padded entries, beyond {SELL_MAX_SLOTS}"
         )
-    E = int(ptr[-1])
-    rows = np.repeat(np.arange(n_rows, dtype=np.int64), row_len)
-    k = np.arange(E, dtype=np.int64) - ptr[rows]
-    dst = off[rows // warp] + k * warp + (rows % warp)
-    return off, row_len, dst
+
+    return off, row_len
+
+
+def _sell_layout(ptr, warp=SELL_SLICE_ROWS):
+    off, row_len = _sell_slices(ptr, warp)
+    rows = np.repeat(np.arange(len(row_len), dtype=np.int64), row_len)
+    k = np.arange(len(rows), dtype=np.int64) - np.asarray(ptr)[rows]
+    return off, row_len, off[rows // warp] + k * warp + (rows % warp)
 
 
 def _alpha2_sell(a2_ptr, a2_j, apid, asign, warp=SELL_SLICE_ROWS):
+    ptr = np.ascontiguousarray(a2_ptr, dtype=np.int64)
+    off, row_len = _sell_slices(ptr, warp)
+    nnz = int(ptr[-1])
+    apid = np.ascontiguousarray(apid, dtype=np.int32)[:nnz]
+    asign = np.ascontiguousarray(asign, dtype=np.int8)[:nnz]
 
-    off, row_len, dst = _sell_layout(a2_ptr, warp)
-    total = int(off[-1])
-    sj = np.zeros(total, dtype=np.int32)
-    sapid = np.zeros(total, dtype=np.int32)
-    sasign = np.zeros(total, dtype=np.int8)
-    sj[dst] = np.ascontiguousarray(a2_j, dtype=np.int32)
-    sapid[dst] = np.ascontiguousarray(apid, dtype=np.int32)
-    sasign[dst] = np.ascontiguousarray(asign, dtype=np.int8)
-    if sapid.size:
-        if int(sapid.max()) > CROSS_MAX_PAIR:
-            raise ValueError(
-                f"alpha2 pair-id {int(sapid.max())} exceeds the 16-bit mode-10 field"
-            )
-    _a2_asign = np.ascontiguousarray(asign, dtype=np.int8)
+    if apid.size < nnz or asign.size < nnz:
+        raise ValueError("invalid packed SELL payload")
 
-    if _a2_asign.size and not np.all((_a2_asign == -1) | (_a2_asign == 1)):
+    if apid.size and (int(apid.max()) > CROSS_MAX_PAIR or int(apid.min()) < 0):
+        raise ValueError("alpha2 pair-id exceeds the 16-bit mode-10 field")
+
+    if asign.size and not np.all((asign == -1) | (asign == 1)):
         raise ValueError("alpha2 asign not in {-1,+1}")
-    spack = (
-        sj.astype(np.uint64)
-        | (
-            (sapid.astype(np.uint64) & np.uint64(CROSS_MAX_PAIR))
-            << np.uint64(CROSS_PAIR_SHIFT)
-        )
-        | (
-            ((sasign.astype(np.int64) & 0xFFFF).astype(np.uint64))
-            << np.uint64(CROSS_SIGN_SHIFT)
-        )
+
+    pack = scatter_sell(
+        ptr, off, np.ascontiguousarray(a2_j, dtype=np.int32), warp, apid, asign
     )
-    return (
-        off,
-        row_len.astype(np.int32),
-        sj,
-        sapid,
-        sasign,
-        spack,
-    )
+    return off, row_len.astype(np.int32), pack
 
 
 def _alpha4_sell(
@@ -692,21 +714,15 @@ def _alpha4_sell(
     warp=SELL_SLICE_ROWS,
     pack_positions: bool = True,
 ):
+    ptr = np.ascontiguousarray(a4_ptr, dtype=np.int64)
+    off, row_len = _sell_slices(ptr, warp)
+    columns = scatter_sell(ptr, off, np.ascontiguousarray(a4_j, dtype=np.int32), warp)
+    positions = (None,) * 4
 
-    off, row_len, dst = _sell_layout(a4_ptr, warp)
-    total = int(off[-1])
-    sj = np.zeros(total, dtype=np.int32)
-    sj[dst] = np.ascontiguousarray(a4_j, dtype=np.int32)
+    if pack_positions:
+        positions = tuple(
+            scatter_sell(ptr, off, np.ascontiguousarray(position, dtype=np.uint8), warp)
+            for position in (a4_p0, a4_p1, a4_p2, a4_p3)
+        )
 
-    if not pack_positions:
-        return off, row_len.astype(np.int32), sj, None, None, None, None
-
-    sp0 = np.zeros(total, dtype=np.uint8)
-    sp1 = np.zeros(total, dtype=np.uint8)
-    sp2 = np.zeros(total, dtype=np.uint8)
-    sp3 = np.zeros(total, dtype=np.uint8)
-    sp0[dst] = np.ascontiguousarray(a4_p0, dtype=np.uint8)
-    sp1[dst] = np.ascontiguousarray(a4_p1, dtype=np.uint8)
-    sp2[dst] = np.ascontiguousarray(a4_p2, dtype=np.uint8)
-    sp3[dst] = np.ascontiguousarray(a4_p3, dtype=np.uint8)
-    return off, row_len.astype(np.int32), sj, sp0, sp1, sp2, sp3
+    return off, row_len.astype(np.int32), columns, *positions

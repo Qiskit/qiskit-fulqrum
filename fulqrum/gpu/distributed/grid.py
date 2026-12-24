@@ -11,6 +11,8 @@
 # that they have been altered from the originals.
 
 
+"""2D tile grid geometry, split communicators, and collective source-tile discovery."""
+
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +44,6 @@ class TileGrid:
     def build(
         cls, p_alpha: int, p_beta: int, alpha_strings, beta_strings
     ) -> "TileGrid":
-
         n_a, n_b = len(alpha_strings), len(beta_strings)
         return cls(
             p_alpha,
@@ -53,40 +54,38 @@ class TileGrid:
 
     @property
     def size(self) -> int:
-
         return self.p_alpha * self.p_beta
 
     def coords(self, rank: int) -> tuple[int, int]:
-
         return rank // self.p_beta, rank % self.p_beta
 
     def rank_of(self, coord_alpha: int, coord_beta: int) -> int:
-
         return coord_alpha * self.p_beta + coord_beta
 
     def tile(self, rank: int) -> Tile:
-
         coord_alpha, coord_beta = self.coords(rank)
         a0, a1 = self.alpha_ranges[coord_alpha]
         b0, b1 = self.beta_ranges[coord_beta]
         return a0, a1, b0, b1, coord_alpha, coord_beta
 
     def tiles(self) -> list:
-
         return [self.tile(rank) for rank in range(self.size)]
 
     def tile_class(self, rank: int, source: int) -> TileClass:
-
         coord_alpha, coord_beta = self.coords(rank)
         source_alpha, source_beta = self.coords(source)
         same_alpha = source_alpha == coord_alpha
         same_beta = source_beta == coord_beta
+
         if same_alpha and same_beta:
             return TileClass.DIAGONAL
+
         if same_beta:
             return TileClass.ALPHA_ONLY
+
         if same_alpha:
             return TileClass.BETA_ONLY
+
         return TileClass.MIXED
 
 
@@ -98,7 +97,6 @@ class GridComms:
 
     @classmethod
     def split(cls, comm, grid: TileGrid) -> "GridComms":
-
         coord_alpha, coord_beta = grid.coords(comm.Get_rank())
         rank = comm.Get_rank()
         return cls(
@@ -116,10 +114,11 @@ class SourceSet:
     reference: Optional[dict] = None
 
     def class_counts(self) -> dict:
-
         counts: dict = {}
+
         for tile_class in self.sources.values():
             counts[tile_class.name] = counts.get(tile_class.name, 0) + 1
+
         return counts
 
 
@@ -135,15 +134,15 @@ class _ScanInput:
     flags: dict = field(default_factory=dict, compare=False, repr=False)
 
     def bra(self) -> tuple[np.ndarray, np.ndarray]:
-
         a0, a1, b0, b1, _coord_alpha, _coord_beta = self.grid.tile(self.rank)
         return self.alpha_strings[a0:a1], self.beta_strings[b0:b1]
 
     def item(self, source: int, tile_class: Optional[TileClass] = None) -> tuple:
-
         a0, a1, b0, b1, _coord_alpha, _coord_beta = self.grid.tile(source)
+
         if tile_class is None:
             tile_class = self.grid.tile_class(self.rank, source)
+
         return (
             source,
             tile_class,
@@ -156,23 +155,26 @@ class _ScanInput:
 
 def _range_flags(bra, src, masks, threads: int) -> tuple:
     """Whether a source range shares strings with, or is one or two flips from, a bra range."""
-
     shares = _contains_rows(bra, src)
+
     if masks is None:
         two = _tile_has_popcount(bra, src, (2,), threads=threads)
         four = _tile_has_popcount(bra, src, (4,), threads=threads)
     else:
         two = _tile_has_connection_hybrid(bra, src, 2, masks[0], threads=threads)
         four = _tile_has_connection_hybrid(bra, src, 4, masks[1], threads=threads)
+
     return shares, two, four
 
 
 def _source_needed(alpha: tuple, beta: tuple) -> bool:
-
+    """Return True if alpha/beta range flags allow any diagonal, single, or double term."""
     a0, a2, a4 = alpha
     b0, b2, b4 = beta
+
     if a0 and b0:
         return True
+
     return (b0 and (a2 or a4)) or (a0 and (b2 or b4)) or (a2 and b2)
 
 
@@ -183,9 +185,9 @@ def _scan(scan: _ScanInput, items: list) -> dict:
     only, so each distinct range is scanned once and the per-source answer is a
     boolean combination of the two.
     """
-
     if not items:
         return {}
+
     alpha_bra, beta_bra = scan.bra()
     masks = scan.flip_masks
     axes = {
@@ -198,17 +200,19 @@ def _scan(scan: _ScanInput, items: list) -> dict:
             None if masks is None else (masks["beta2"], masks["beta4"]),
         ),
     }
+
     wanted = {}
+
     for _source, _tile_class, alpha_src, beta_src, alpha_key, beta_key in items:
         wanted.setdefault(("alpha", alpha_key), alpha_src)
         wanted.setdefault(("beta", beta_key), beta_src)
+
     todo = [(key, src) for key, src in wanted.items() if key not in scan.flags]
     threads = max(1, int(scan.threads))
     per_check = min(threads, 4)
     workers = max(1, min(len(todo), threads // per_check))
 
     def compute(entry):
-
         (axis, _range), src = entry
         bra, axis_masks = axes[axis]
         return entry[0], _range_flags(bra, src, axis_masks, per_check)
@@ -218,6 +222,7 @@ def _scan(scan: _ScanInput, items: list) -> dict:
     else:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             computed = list(executor.map(compute, todo))
+
     scan.flags.update(computed)
     return {
         source: tile_class
@@ -228,61 +233,37 @@ def _scan(scan: _ScanInput, items: list) -> dict:
     }
 
 
-def _signatures(scan: _ScanInput) -> tuple[int, int]:
-
-    alpha_bra, beta_bra = scan.bra()
-    signature = []
-    for bra, strings, keys in (
-        (alpha_bra, scan.alpha_strings, ("alpha2", "alpha4")),
-        (beta_bra, scan.beta_strings, ("beta2", "beta4")),
-    ):
-        value = 0
-        if np.ndim(bra) > 1:
-            if any(scan.flip_masks.get(key) for key in keys):
-                raise ValueError(
-                    "flip masks are single-word; multi-word strings use dense discovery"
-                )
-            signature.append(value)
-            continue
-        for key in keys:
-            for mask, _positions in scan.flip_masks.get(key, []):
-                flipped = bra.astype(np.uint64) ^ np.uint64(mask)
-                if np.isin(flipped, strings, assume_unique=False).any():
-                    value |= int(mask)
-        signature.append(value)
-    return signature[0], signature[1]
-
-
-def _mixed_sources(scan: _ScanInput, comms: GridComms) -> dict:
-
+def _mixed_sources(scan: _ScanInput) -> dict:
+    """Classify off-row, off-column (mixed) source tiles using the alpha/beta flags from the row/column scan."""
     grid = scan.grid
     coord_alpha, coord_beta = grid.coords(scan.rank)
-    signature_alpha, signature_beta = _signatures(scan)
-    column_alpha = comms.beta.allgather(signature_alpha)
-    row_beta = comms.alpha.allgather(signature_beta)
-    any_masks = any(
-        len(scan.flip_masks.get(key, [])) > 0
-        for key in ("alpha2", "alpha4", "beta2", "beta4")
-    )
-    items = []
-    for source_alpha in range(grid.p_alpha):
-        if source_alpha == coord_alpha:
-            continue
-        if any_masks and (column_alpha[coord_alpha] & column_alpha[source_alpha]) == 0:
-            continue
-        for source_beta in range(grid.p_beta):
-            if source_beta == coord_beta:
-                continue
-            if any_masks and (row_beta[coord_beta] & row_beta[source_beta]) == 0:
-                continue
-            items.append(
-                scan.item(grid.rank_of(source_alpha, source_beta), TileClass.MIXED)
-            )
-    return _scan(scan, items)
+    alpha = [
+        (coord, scan.flags[("alpha", bounds)])
+        for coord, bounds in enumerate(grid.alpha_ranges)
+        if coord != coord_alpha
+    ]
+    beta = [
+        (coord, scan.flags[("beta", bounds)])
+        for coord, bounds in enumerate(grid.beta_ranges)
+        if coord != coord_beta
+    ]
+
+    # When no off-diagonal range shares strings with our bra range, only
+    # single-alpha + single-beta (a2 and b2) couplings can connect mixed tiles.
+    if not any(flags[0] for _, flags in alpha + beta):
+        alpha = [(coord, flags) for coord, flags in alpha if flags[1]]
+        beta = [(coord, flags) for coord, flags in beta if flags[1]]
+
+    return {
+        grid.rank_of(ca, cb): TileClass.MIXED
+        for ca, flags_a in alpha
+        for cb, flags_b in beta
+        if _source_needed(flags_a, flags_b)
+    }
 
 
 def _row_and_column_sources(scan: _ScanInput) -> dict:
-
+    """Scan all source tiles sharing this rank's alpha row or beta column."""
     grid = scan.grid
     coord_alpha, coord_beta = grid.coords(scan.rank)
     items = [
@@ -298,9 +279,10 @@ def _row_and_column_sources(scan: _ScanInput) -> dict:
 
 
 def _cross_check_error(sources: dict, reference: dict) -> Optional[str]:
-
+    """Compare fast row/column discovery against a full-grid reference scan."""
     if sources == reference:
         return None
+
     only_reference = sorted(set(reference) - set(sources))
     only_fast = sorted(set(sources) - set(reference))
     class_diff = {
@@ -323,7 +305,7 @@ def discover_sources(
     threads: int,
     cross_check_max_ranks: int,
 ) -> SourceSet:
-
+    """Discover all source tiles needed by this rank and verify mixed-tile symmetry."""
     rank = comms.world.Get_rank()
     scan = _ScanInput(
         grid,
@@ -342,19 +324,23 @@ def discover_sources(
         reference = _scan(scan, [scan.item(source) for source in range(grid.size)])
 
     sources = _row_and_column_sources(scan)
-    sources.update(_mixed_sources(scan, comms))
+    sources.update(_mixed_sources(scan))
     error = None if reference is None else _cross_check_error(sources, reference)
     raise_on_every_rank(comms.world, error, RuntimeError, "source-tile discovery")
+
     mixed_sources = sorted(
         source
         for source, tile_class in sources.items()
         if tile_class is TileClass.MIXED
     )
+
+    # Exchange mixed-source adjacency via Alltoall to verify Hermitian symmetry.
     need_receive = np.zeros(grid.size, dtype=np.int32)
     need_receive[mixed_sources] = 1
     need_send = np.empty_like(need_receive)
     comms.world.Alltoall(need_receive, need_send)
     mixed_destinations = sorted(np.flatnonzero(need_send).tolist())
+
     raise_on_every_rank(
         comms.world,
         None

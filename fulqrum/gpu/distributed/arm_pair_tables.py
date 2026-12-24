@@ -11,6 +11,8 @@
 # that they have been altered from the originals.
 
 
+"""Same-sector single-excitation (aa/bb) pair-table payload and derivation helpers."""
+
 from dataclasses import dataclass
 
 
@@ -34,8 +36,9 @@ class ArmPairTablesPayload:
 
 
 def pair_payload_error(payload: ArmPairTablesPayload, n_b_rows: int, n_a_columns: int):
-
+    """Validate device pointers and dimensions in ``payload``; return error text or None."""
     errors = []
+
     if payload.aa_enable:
         if not all(
             (
@@ -47,37 +50,46 @@ def pair_payload_error(payload: ArmPairTablesPayload, n_b_rows: int, n_a_columns
             )
         ):
             errors.append("aa pair table without its device tables")
+
         if not 0 < payload.aa_pairs <= 65536:
             errors.append(f"aa pair count {payload.aa_pairs} outside 1..65536")
+
         if payload.aa_t_rows < n_b_rows:
             errors.append(
                 f"aa pair table has {payload.aa_t_rows} rows for {n_b_rows} beta rows"
             )
+
     if payload.bb_enable:
         if not (payload.bb_word and payload.bb_t):
             errors.append("bb pair table without its device tables")
+
         if payload.bb_pairs <= 0:
             errors.append(f"bb pair count {payload.bb_pairs}")
+
         if payload.bb_t_cols < n_a_columns:
             errors.append(
                 f"bb pair table has {payload.bb_t_cols} columns for {n_a_columns} alpha columns"
             )
+
     if payload.aaaa_min_blocks not in (0, 5, 6):
         errors.append(f"aaaa minimum blocks {payload.aaaa_min_blocks} not 0, 5 or 6")
+
     return "; ".join(errors) or None
 
 
 def pair_table_options(environ):
-
+    """Read and validate the ``FQ_AA_PAIR_TABLE`` and ``FQ_BB_PAIR_TABLE`` flags."""
     aa = environ.get("FQ_AA_PAIR_TABLE", "1")
     bb = environ.get("FQ_BB_PAIR_TABLE", "1")
+
     if aa not in ("0", "1") or bb not in ("0", "1"):
         raise ValueError("FQ_AA_PAIR_TABLE and FQ_BB_PAIR_TABLE must be 0 or 1")
+
     return aa == "1", bb == "1"
 
 
 def pair_id(p, q, n):
-
+    """Map unordered orbital pairs ``(p, q)`` in ``0..n-1`` to packed upper-triangular IDs."""
     import numpy as np
 
     p = np.asarray(p, dtype=np.int64)
@@ -87,27 +99,32 @@ def pair_id(p, q, n):
 
 
 def between_parity_sign(bra, p, q):
-
+    """Return the fermionic parity sign (+1 or -1) strictly between orbitals ``p`` and ``q``."""
     from ..common.wide import between_parity_w
 
     return between_parity_w(bra, p, q)
 
 
 def derive_pair_table(cpb, sign, pairs, n_pairs, n_other):
-
+    """Collapse per-edge ``cpb`` rows into a per-pair table if all duplicates agree exactly."""
     import numpy as np
 
     pairs = np.asarray(pairs, dtype=np.int64)
     e = len(pairs)
     cpb = np.asarray(cpb, dtype=np.float64)
+
     if cpb.size < e * int(n_other):
         return None
+
     d = np.zeros((n_pairs, n_other), dtype=np.float64)
     present = np.zeros(n_pairs, dtype=bool)
+
     if e == 0:
         return d, present
+
     if pairs.min() < 0 or pairs.max() >= n_pairs:
         return None
+
     vals = (
         cpb[: e * int(n_other)].reshape(e, n_other)
         * np.asarray(sign, dtype=np.float64)[:, None]
@@ -116,15 +133,19 @@ def derive_pair_table(cpb, sign, pairs, n_pairs, n_other):
     first[pairs[::-1]] = np.arange(e - 1, -1, -1)
     present = first >= 0
     d[present] = vals[first[present]]
+
+    # Fail closed if any orbital pair produces inconsistent sign-adjusted rows.
     if not np.array_equal(vals, d[pairs]):
         return None
+
     return d, present
 
 
 def merge_pair_tables(d_base, present_base, d_new, present_new):
-
+    """Merge two pair tables if overlapping entries agree exactly; otherwise return None."""
     if not tables_agree(d_base, present_base, d_new, present_new):
         return None
+
     d = d_base.copy()
     add = present_new & ~present_base
     d[add] = d_new[add]
@@ -132,7 +153,7 @@ def merge_pair_tables(d_base, present_base, d_new, present_new):
 
 
 def tables_agree(d1, present1, d2, present2):
-
+    """Return True if both pair tables match exactly on all jointly present pairs."""
     import numpy as np
 
     both = present1 & present2
@@ -140,7 +161,7 @@ def tables_agree(d1, present1, d2, present2):
 
 
 def occupation_bits(strings, n_orb):
-
+    """Expand 1- or 2-word bitstrings into a float64 occupation matrix ``(len, n_orb)``."""
     import numpy as np
 
     from ..common.wide import WORD_BITS
@@ -148,52 +169,52 @@ def occupation_bits(strings, n_orb):
     s = np.asarray(strings, dtype=np.uint64)
     orbitals = np.arange(n_orb, dtype=np.int64)
     shifts = (orbitals % WORD_BITS).astype(np.uint64)
+
     if s.ndim == 1:
         return ((s[:, None] >> shifts[None, :]) & np.uint64(1)).astype(np.float64)
+
     words = s[:, orbitals // WORD_BITS]
     return ((words >> shifts[None, :]) & np.uint64(1)).astype(np.float64)
 
 
 def aa_table(d, bra_beta, n_beta):
-
+    """Contract beta occupations with alpha pair table ``d`` -> ``(n_beta_bra, n_pairs)``."""
     import numpy as np
 
     return np.ascontiguousarray(occupation_bits(bra_beta, n_beta) @ d.T)
 
 
 def bb_table(d, bra_alpha, n_alpha):
-
+    """Contract beta pair table ``d`` with alpha occupations -> ``(n_pairs, n_alpha_bra)``."""
     import numpy as np
 
     return np.ascontiguousarray(d @ occupation_bits(bra_alpha, n_alpha).T)
 
 
 def csr_to_sell_values(values, ptr, off, lengths):
-
+    """Scatter CSR edge values into the SELL-32 layout matching ``off`` and ``lengths``."""
     import numpy as np
 
     ptr = np.asarray(ptr, dtype=np.int64)
     off = np.asarray(off, dtype=np.int64)
     lengths = np.asarray(lengths, dtype=np.int64)
     n = len(lengths)
+
     if len(ptr) != n + 1 or not np.array_equal(np.diff(ptr), lengths):
         raise ValueError("CSR row lengths disagree with SELL lengths")
-    from .tile_tables import SELL_SLICE_ROWS
 
-    # slot = off[row // S] + (i - ptr[row]) * S + row % S for entry i of a row;
-    # everything except i * S is constant along a row, so it is built per row.
-    rows = np.arange(n, dtype=np.int64)
-    row_base = off[rows // SELL_SLICE_ROWS] + rows % SELL_SLICE_ROWS
-    row_base -= ptr[:-1] * SELL_SLICE_ROWS
-    slot = np.repeat(row_base, lengths)
-    slot += np.arange(int(ptr[-1]), dtype=np.int64) * SELL_SLICE_ROWS
-    out = np.zeros(int(off[-1]), dtype=np.float64)
-    out[slot] = np.asarray(values, dtype=np.float64)[: int(ptr[-1])]
-    return out
+    from .tile_tables import SELL_SLICE_ROWS, scatter_sell
+
+    return scatter_sell(
+        np.ascontiguousarray(ptr),
+        np.ascontiguousarray(off),
+        np.ascontiguousarray(values, dtype=np.float64),
+        SELL_SLICE_ROWS,
+    )
 
 
 def bb_words(ptr, p0, p1, bra_beta, n_beta):
-
+    """Pack beta single-excitation pair IDs and parity sign bits into uint32 words."""
     import numpy as np
 
     ptr = np.asarray(ptr, dtype=np.int64)
@@ -203,6 +224,7 @@ def bb_words(ptr, p0, p1, bra_beta, n_beta):
     q = np.asarray(p1[:nnz], dtype=np.int64)
     pid = pair_id(p, q, n_beta)
     neg = between_parity_sign(np.asarray(bra_beta, dtype=np.uint64)[rows], p, q) < 0
+
     from .tile_tables import SIGNED_PAIR_NEGATIVE
 
     negative = np.where(neg, np.uint32(SIGNED_PAIR_NEGATIVE), np.uint32(0))

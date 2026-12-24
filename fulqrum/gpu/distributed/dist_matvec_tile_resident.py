@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import time
 import warnings
 from types import SimpleNamespace
@@ -44,6 +45,7 @@ from . import _collective
 from .exchange import ExchangeExecutor
 from .recorder import MatvecRecorder, RecorderSettings
 from .grid import GridComms, TileGrid, discover_sources
+from .sparse_vec import gather_sparse, probe_limit
 from .operator_check import DIRECTION_TOLERANCE, unsupported_groups
 from .local_comm import LocalComm, mpi_namespace
 from .rank_agreement import (
@@ -120,12 +122,9 @@ from .arm_pair_tables import (
 )
 from .tables import (
     TableOptions,
-    aabb_coefficients,
     arm_cache_sizes,
     build_tile_tables,
-    chunked_pair_table,
     hbm_fit_error,
-    pair_table_rows,
 )
 from .wide_sign_check import beta_word_sign_error, check_enabled, double_sign_error
 from .tile_tables import (
@@ -174,17 +173,8 @@ def _operator_tables(spmv):
 _ALPHA2_SELL_KEYS = (
     "d_alpha2_sell_off",
     "d_alpha2_sell_len",
-    "d_alpha2_sell_j",
-    "d_alpha2_sell_apid",
-    "d_alpha2_sell_asign",
+    "d_alpha2_sell_pack",
 )
-
-
-def _last_value(array) -> int:
-
-    if array is None or array.size == 0:
-        return 0
-    return int(array[-1:].get()[0])
 
 
 def _check_key_shapes(arrays, sector_words):
@@ -743,6 +733,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
             self._config.value("FQ_BBBB_CLASS_ALPHA_CHUNKS_PER_GROUP")
         )
         self._bbbb_class_state: dict = {}
+        self._plan_stream = None
+        self._release_class_scratch = False
         self._bbbb_class_bytes = 0
         self._aaaa_class_enabled = bool(tuned.value("aaaa_class"))
         self._aaaa_class_min = int(self._config.value("FQ_AAAA_CLASS_MIN_SIZE"))
@@ -803,6 +795,21 @@ class TileGPUResidentHamiltonian(LinearOperator):
         )
         self._recorder = None
         self._matvec_call_idx = 0
+        self._sparse_mode = self._config.value("FQ_MATVEC_WITH_SP_VEC")
+
+        if (
+            self._sparse_mode == "probe"
+            and self._comm.Get_size() > 1
+            and self._rank == 0
+        ):
+            self._logger.warning(
+                "FQ_MATVEC_WITH_SP_VEC=probe repeats sparse input probing and MPI "
+                "collectives on every matvec (including dense vectors); prefer "
+                "FQ_MATVEC_WITH_SP_VEC=auto for multi-rank solves."
+            )
+
+        self._reset_sparse_probe()
+        self._sparse_eligible = False
         self._first_matvec_logged = False
 
         self._comm_timing_enabled = (
@@ -990,7 +997,10 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 f"{CLIQUE_MAX_ORBITALS} orbitals in each half"
             )
         self._construction_timing["gpu_upload"] = time.perf_counter() - _t
-        self._arm_plans = run_on_every_rank(self._comm, "arm plan", self._plan_arms)
+        try:
+            self._arm_plans = run_on_every_rank(self._comm, "arm plan", self._plan_arms)
+        finally:
+            self._direct_beta_inputs = None
         self._construction_timing["key_words"] = list(self._key_words)
         self._construction_timing["operator_bytes"] = int(self._operator_bytes)
         if self._cupy_available:
@@ -1276,6 +1286,48 @@ class TileGPUResidentHamiltonian(LinearOperator):
             single_word_strings(self._d_alpha_uniq, "diagonal"),
         )
         return FactoredDiagonal(self, geometry, tables, self._num_alpha)
+
+    def lowest_diagonal_start(self, *, host=False):
+        """Build a preconditioner diagonal and lowest-diagonal initial guess for PRIMME.
+
+        Must be called collectively on all MPI ranks. Finds the global minimum
+        of the Hamiltonian diagonal and returns ``(diag_local, v0_local)``, where:
+
+        - ``diag_local`` is this rank's local diagonal (factored/device GPU
+          diagonal by default, or a host NumPy array when ``host=True``).
+        - ``v0_local`` is a :class:`SingleEntryStart` placing a ``1`` at the
+          first local index attaining the global minimum (or zero if this rank
+          does not hold the minimum).
+        """
+        from .factored_diagonal import SingleEntryStart
+
+        def local():
+            if host:
+                from .tile_build import host_diagonal_argmin
+
+                diagonal = self.diag_local
+            else:
+                diagonal = self.diag_local_factored
+                if diagonal is not None:
+                    return diagonal, *diagonal.minimum()
+                diagonal = self.diag_local_device
+            if not diagonal.size:
+                return diagonal, float("inf"), None
+            index = host_diagonal_argmin(diagonal) if host else int(diagonal.argmin())
+            value = float(diagonal[index])
+            if not np.isfinite(value):
+                raise ValueError("nonfinite Hamiltonian diagonal")
+            return diagonal, value, index
+
+        diagonal, value, index = run_on_every_rank(
+            self._comm, "diagonal minimum", local
+        )
+        lowest = self._comm.allreduce(value, op=self._MPI.MIN)
+        if not np.isfinite(lowest):
+            raise ValueError("cannot initialize from an empty diagonal")
+        return diagonal, SingleEntryStart(
+            self._n_local, index if value == lowest else None
+        )
 
     def _host_diag_local(self, spmv, num_alpha: int) -> np.ndarray:
 
@@ -1576,19 +1628,22 @@ class TileGPUResidentHamiltonian(LinearOperator):
     def _build_flip_masks(self) -> dict:
 
         spmv = self._hsub.spmv
+        self._operator_masks_ready = False
         if hasattr(spmv, "flip_masks"):
             return masks_for_words(spmv.flip_masks, self._key_words)
-        if isinstance(spmv, FulqrumSpMV) and hasattr(spmv, "num_alpha"):
+        if isinstance(spmv, FulqrumSpMV) and self._cached_gpu_data is not None:
             try:
                 gpu_data = self._cached_gpu_data
-                if gpu_data is None:
-                    gpu_data = _operator_tables(spmv)
                 grp_oi = np.asarray(gpu_data["grp_offdiag_inds"])
                 grp_os = np.asarray(gpu_data["grp_offdiag_sizes"])
-                return masks_for_words(
-                    _group_flip_masks(grp_oi, grp_os, int(spmv.num_alpha)),
+                masks = masks_for_words(
+                    _group_flip_masks(
+                        grp_oi, grp_os, int(spmv.subspace.num_alpha_qubits)
+                    ),
                     self._key_words,
                 )
+                self._operator_masks_ready = True
+                return masks
             except (RuntimeError, ValueError, KeyError) as error:
                 warnings.warn(
                     f"Unable to build operator flip masks on rank {self._rank}; "
@@ -1998,11 +2053,10 @@ class TileGPUResidentHamiltonian(LinearOperator):
             steps[name] = now - clock[0]
             clock[0] = now
 
-        cached = self._cached_gpu_data
-        self._cached_gpu_data = None
-
         def groups():
 
+            cached = self._cached_gpu_data
+            self._cached_gpu_data = None
             gpu_data = cached if cached is not None else _operator_tables(spmv)
             step("operator_tables")
             grp4 = self._read_operator_groups(spmv, gpu_data)
@@ -2012,6 +2066,16 @@ class TileGPUResidentHamiltonian(LinearOperator):
             self._comm, "operator groups", groups
         )
         self._choose_table_source(reason)
+
+        # Disable sparse-vector matvec (or cap input amplitudes) if large
+        # operator coefficients could overflow float64 accumulations.
+        if self._sparse_limit and self._host_arms and self._aabb_factored:
+            coefficients = gpu_data["term_coeffs_re"]
+            magnitude = max(-coefficients.min(initial=0), coefficients.max(initial=0))
+            bound = np.finfo(np.float64).max / (max(len(coefficients), 1) * 1024)
+            self._sparse_eligible = bool(magnitude <= bound)
+            self._sparse_amplitude_limit = bound / max(1.0, magnitude)
+
         step("operator_groups")
         self_tables = _build_tile_connection_tables(
             self._alpha_bra,
@@ -2020,6 +2084,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
             self._beta_bra,
             self._flip_masks,
             threads=self._build_threads,
+            gpu=True,
         )
         step("self_connections")
         self._d_alpha_uniq = _to_device(self._alpha_uniq, np.uint64)
@@ -2032,6 +2097,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._upload_aabb_coefficients(spmv, gpu_data, grp4_direct)
         step("aabb_coefficients")
         self._set_bra_self_tables(self_tables)
+        del gpu_data, grp4_direct
         self._build_source_tile_tables(self_tables)
         step("source_tile_tables")
 
@@ -2048,6 +2114,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         finally:
             self._host_tile_tables = None
             self._host_aabb_g = None
+            self._aabb_parent_plan_raw_residual = None
 
         self._self_beta_graph_cache = None
         step("aabb_plans")
@@ -2074,8 +2141,6 @@ class TileGPUResidentHamiltonian(LinearOperator):
 
     def _read_operator_groups(self, spmv, gpu_data):
 
-        from fulqrum.gpu.distributed.tile_discovery import _group_flip_masks  # noqa: PLC0415
-
         num_alpha = int(spmv.subspace.num_alpha_qubits)
         num_beta = int(spmv.width) - num_alpha
         self._num_alpha = num_alpha
@@ -2097,9 +2162,10 @@ class TileGPUResidentHamiltonian(LinearOperator):
             sub[name] = now - clock[0]
             clock[0] = now
 
-        self._flip_masks = masks_for_words(
-            _group_flip_masks(grp_oi, grp_os, num_alpha), self._key_words
-        )
+        if not self._operator_masks_ready:
+            self._flip_masks = masks_for_words(
+                _group_flip_masks(grp_oi, grp_os, num_alpha), self._key_words
+            )
         check_masks_fit(self._flip_masks, self._key_words)
         step("flip_masks")
         grp4_direct = None
@@ -2375,6 +2441,19 @@ class TileGPUResidentHamiltonian(LinearOperator):
             )
 
         self._aabb_csr_bytes += self._tile_tables.cross_sector_bytes()
+        if self._wide_strings:
+            self._direct_beta_inputs = {
+                coord: table.singles
+                for coord, table in self._host_tile_tables.beta.items()
+            }
+        self._alpha_edge_flags = (
+            {
+                coord: (bool(table.singles.ptr[-1]), bool(table.doubles.ptr[-1]))
+                for coord, table in self._host_tile_tables.alpha.items()
+            }
+            if keep_host
+            else {}
+        )
         timing = self._construction_timing
         timing["peer_csr_cache_build"] = time.perf_counter() - started
         timing["peer_csr_cache_cpu_build"] = host_seconds
@@ -2443,20 +2522,21 @@ class TileGPUResidentHamiltonian(LinearOperator):
         )
         parent = self._aabb_parent_plan
         plans = {}
+        direct_by_beta = {}
         for src_rank in set(self._sources_2d) | {self._rank}:
             view = self._tile_tables.sources[src_rank].launch_view
             same_alpha, same_beta = self._same_coordinates(src_rank)
             remote = self._aabb_remote_beta_plans.get(src_rank)
+            edges = self._alpha_edge_flags.get(self._rank_tiles[src_rank][4])
+            if edges is None:
+                edges = (bool(view["d_alpha2_ptr"][-1]), bool(view["d_alpha4_ptr"][-1]))
             facts = SourceFacts(
                 is_bra=src_rank == self._rank,
                 same_alpha=same_alpha,
                 same_beta=same_beta,
-                singles_edges=int(cupy.asnumpy(view["d_alpha2_ptr"][-1:])[0]) > 0,
-                singles_sell=all(
-                    _dev_nonnull(view.get(k))
-                    for k in (*_ALPHA2_SELL_KEYS, "d_alpha2_sell_pack")
-                ),
-                doubles_edges=_last_value(view.get("d_alpha4_ptr")) > 0,
+                singles_edges=edges[0],
+                singles_sell=all(_dev_nonnull(view.get(k)) for k in _ALPHA2_SELL_KEYS),
+                doubles_edges=edges[1],
                 doubles_sell=view.get("d_alpha4_sell_j") is not None,
                 parent_built=parent is not None,
                 parent_plan=parent is not None and parent["n_beta_edges"] > 0,
@@ -2473,7 +2553,11 @@ class TileGPUResidentHamiltonian(LinearOperator):
             plans[src_rank] = plan_arms(facts, settings)
             self._validate_clique_plan(src_rank, plans[src_rank])
             if plans[src_rank].aabb_path == ARM_DIRECT:
-                self._build_direct_cross(src_rank, view)
+                coord = self._rank_tiles[src_rank][5]
+                if coord not in direct_by_beta:
+                    direct_by_beta[coord] = self._build_direct_cross(coord)
+                if direct_by_beta[coord] is not None:
+                    self._aabb_direct[src_rank] = direct_by_beta[coord]
             self._log_arm_plan(src_rank, plans[src_rank], same_alpha, same_beta)
         if any(
             plan.aabb_path in (ARM_CLIQUE, ARM_TRANSPOSED_CLIQUE)
@@ -2500,32 +2584,31 @@ class TileGPUResidentHamiltonian(LinearOperator):
             self._self_beta_graph_cache = (key, (bptr, bj, bp0, bp1), graph)
         return self._self_beta_graph_cache[2]
 
-    def _build_direct_cross(self, src_rank, view) -> None:
+    def _build_direct_cross(self, coord) -> Optional[DirectCross]:
 
-        import cupy
-
+        self._check_identity_slots("direct cross")
+        csr = self._direct_beta_inputs[coord]
+        start, stop = self._beta_ranges[coord]
         graph = sorted_beta_graph(
-            *(
-                cupy.asnumpy(view[k])
-                for k in ("d_beta2_ptr", "d_beta2_j", "d_beta2_p0", "d_beta2_p1")
-            ),
+            csr.ptr,
+            csr.j,
+            *csr.positions,
             self._beta_bra,
             self._num_beta,
-            self._rank_tiles[src_rank][3] - self._rank_tiles[src_rank][2],
-            source_slots=cupy.asnumpy(self._d_beta_slot_persistent),
+            stop - start,
         )
         if not len(graph["words"]) or not self._n_a_local:
-            return
+            return None
         _, tasks = full_source_plan(graph, self._n_a_local)
         cross = DirectCross(
             beta_words=_to_device(graph["words"], np.uint64),
             tasks=_to_device(tasks, np.int32),
             num_tasks=len(tasks),
         )
-        self._aabb_direct[src_rank] = cross
         self._aabb_direct_bytes += int(cross.beta_words.nbytes) + int(
             cross.tasks.nbytes
         )
+        return cross
 
     def _log_arm_plan(self, src_rank, plan, same_alpha, same_beta) -> None:
 
@@ -2737,9 +2820,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         return d_out
 
     def _build_host_arm_values(self) -> None:
-
-        import cupy  # noqa: PLC0415
-
+        """Build host-computed single/double arm tables and upload them to device memory."""
         spmv = self._hsub.spmv
         threads = self._build_threads
         sub = {}
@@ -2808,9 +2889,11 @@ class TileGPUResidentHamiltonian(LinearOperator):
                     src_rank, view, bb_t, payload, keep, session, host_src
                 )
                 step("fill_beta_arms")
+
             if same_beta and (self._aaaa_min_blocks or self._aaaa_identity_slot):
                 payload.aaaa_min_blocks = int(self._aaaa_min_blocks)
                 payload.aaaa_identity_slot = int(bool(self._aaaa_identity_slot))
+
             enabled = (
                 payload.aa_enable
                 or payload.bb_enable
@@ -2823,9 +2906,12 @@ class TileGPUResidentHamiltonian(LinearOperator):
             )
             self._arm_pair_bytes += sum(int(array.nbytes) for array in keep)
             step("payload")
+
         self._caches_built = True
+
         for name, seconds in sub.items():
             self._construction_timing["arms_" + name] = seconds
+
         self._logger.debug(
             "Host arm table construction: rank=%d %s",
             self._rank,
@@ -4016,8 +4102,12 @@ class TileGPUResidentHamiltonian(LinearOperator):
         )
 
     def _get_shared_arm_scratch(self, min_doubles: int):
+        """Return a reusable GPU scratch buffer shared between cross-term and aaaa class arms.
 
-        import cupy
+        These arms run sequentially on ``_compute_stream``, so sharing a single
+        buffer avoids reserving duplicate HBM for both scratch spaces.
+        """
+        import cupy  # noqa: PLC0415
 
         budget = self._xterm_scratch_bytes // 8
 
@@ -4044,12 +4134,32 @@ class TileGPUResidentHamiltonian(LinearOperator):
 
         if self._xterm_flag is None:
             self._xterm_flag = cupy.zeros(1, dtype=cupy.int32)
+
         budget = self._xterm_scratch_bytes // 8
+
         if budget and doubles <= budget:
             if self._xterm_scratch is None:
                 self._xterm_scratch = self._get_shared_arm_scratch(budget)[:budget]
             return self._xterm_scratch, self._xterm_flag
+
         return cupy.empty(max(int(doubles), 1), dtype=cupy.float64), self._xterm_flag
+
+    def _planning_stream(self):
+        """Return a CUDA stream for one-time plan/table builds.
+
+        When host-built arm tables are active, they are already ready on device
+        independently of in-flight matvec kernels, so plan construction can use
+        a dedicated non-blocking stream without stalling ``_compute_stream``.
+        """
+        if not self._host_arms:
+            return self._compute_stream
+
+        if self._plan_stream is None:
+            import cupy  # noqa: PLC0415
+
+            self._plan_stream = cupy.cuda.Stream(non_blocking=True)
+
+        return self._plan_stream
 
     def _lbg_plan(
         self,
@@ -4097,7 +4207,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 )
                 t0 = time.perf_counter()
                 try:
-                    with self._compute_stream:
+                    stream = self._planning_stream()
+                    with stream:
                         plan = aabb_lbg.build_plan(
                             probe,
                             clique_panel_row,
@@ -4110,6 +4221,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
                             rsl_cache=self._aabb_lbg_rsl_cache,
                         )
                         state = (plan, *self._xterm_buffers(plan.scratch_doubles))
+                    if stream is not self._compute_stream:
+                        self._compute_stream.wait_event(stream.record())
                     self._logger.debug(
                         f"Label-batched clique plan ready: rank={self._rank} src={src_rank} remote={bool(remote)} "
                         f"scratch={plan.scratch_doubles * 8 / 2**30:.2f} GiB build={time.perf_counter() - t0:.2f}s "
@@ -4255,6 +4368,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         same_beta,
         add_diag,
         stream_handle,
+        sparse=None,
     ) -> None:
 
         view = self._tile_tables.sources[src_rank].launch_view
@@ -4313,6 +4427,9 @@ class TileGPUResidentHamiltonian(LinearOperator):
         bbbb_class = self._beta_double_class(src_rank, view, caches, same_alpha)
         aaaa_class = self._alpha_double_class(src_rank, view, caches, same_beta)
 
+        # Once a host-built double-excitation cache is replaced by its
+        # double-class representation, drop the redundant CSR/SELL values from
+        # HBM immediately so memory is reclaimed after this matvec.
         if self._host_arms:
             if bbbb_class is not None:
                 self._arm_caches.pop(("bbbb", src_rank), None)
@@ -4325,9 +4442,8 @@ class TileGPUResidentHamiltonian(LinearOperator):
         if (self._bbbb_class_enabled and same_alpha and built[0]) or (
             self._aaaa_class_enabled and same_beta and built[1]
         ):
-            import cupy  # noqa: PLC0415
+            self._release_class_scratch = True
 
-            cupy.get_default_memory_pool().free_all_blocks()
         self._check_identity_slots("source arms")
         launch = SourceLaunch(
             geometry=geometry,
@@ -4361,7 +4477,10 @@ class TileGPUResidentHamiltonian(LinearOperator):
             bbbb_class=bbbb_class,
             aaaa_class=aaaa_class,
         )
-        self._add_aabb_events(launch, src_rank, same_alpha, same_beta)
+
+        if sparse is None:
+            self._add_aabb_events(launch, src_rank, same_alpha, same_beta)
+
         try:
             if add_diag:
                 self._launch_bra_diagonal(
@@ -4374,7 +4493,13 @@ class TileGPUResidentHamiltonian(LinearOperator):
                     (0, self._n_b_local),
                     stream_handle,
                 )
-            launch_steady_arms(launch)
+
+            if sparse is None:
+                launch_steady_arms(launch)
+            elif sparse.columns[src_rank]:
+                from .kernel_launch import launch_sparse_source  # noqa: PLC0415
+
+                launch_sparse_source(launch, sparse.columns[src_rank], sparse.scratch)
         except RuntimeError as error:
             raise RuntimeError(
                 f"rank {self._rank} source {src_rank} ({source_class(same_alpha, same_beta)}): "
@@ -4406,12 +4531,20 @@ class TileGPUResidentHamiltonian(LinearOperator):
         return dict(self._arm_order, aaaa=int(group))
 
     def _beta_double_class(self, src_rank, view, caches, same_alpha):
+        """Lazily build dense-block class tables for beta-double excitations.
 
+        Rank-local optimization: if native eligibility is exceeded or GPU memory
+        is tight (``OutOfMemoryError``/``OverflowError``), this source falls
+        back cleanly to the CSR beta-double kernel without affecting other ranks.
+        """
         if not (self._bbbb_class_enabled and same_alpha):
             return None
+
         if src_rank in self._bbbb_class_state:
             return self._bbbb_class_state[src_rank]
+
         cache = caches.get("bbbb")
+
         if (
             cache is None
             or view.get("d_beta4_ptr") is None
@@ -4419,48 +4552,84 @@ class TileGPUResidentHamiltonian(LinearOperator):
         ):
             self._bbbb_class_state[src_rank] = None
             return None
+
         import cupy  # noqa: PLC0415
 
         from .doubles_classes import double_class_tables  # noqa: PLC0415
 
         started = time.perf_counter()
-        self._compute_stream.synchronize()
+        stream = self._planning_stream()
         _, _, b0_peer, b1_peer, _, _ = self._rank_tiles[src_rank]
 
-        with self._compute_stream:
-            tables = double_class_tables(
-                view["d_beta4_ptr"][: self._n_b_local + 1],
-                view["d_beta4_j"],
-                cache,
-                self._d_beta_uniq[self._b0 : self._b0 + self._n_b_local],
-                self._d_beta_uniq[b0_peer:b1_peer],
-                self._bbbb_class_min,
-                xp=cupy,
+        try:
+            with stream:
+                # Disallow the CuPy fallback inside double_class_tables so
+                # oversized/ineligible inputs fall back to CSR instead of
+                # allocating large temporary CuPy buffers.
+                tables = double_class_tables(
+                    view["d_beta4_ptr"][: self._n_b_local + 1],
+                    view["d_beta4_j"],
+                    cache,
+                    self._d_beta_uniq[self._b0 : self._b0 + self._n_b_local],
+                    self._d_beta_uniq[b0_peer:b1_peer],
+                    self._bbbb_class_min,
+                    xp=cupy,
+                    unique_edges=True,
+                    allow_cupy_fallback=False,
+                )
+
+                if tables is None:
+                    self._logger.warning(
+                        f"Beta double classes skipped (native eligibility exceeded), falling back to CSR: "
+                        f"rank={self._rank} src={src_rank}"
+                    )
+                    self._bbbb_class_state[src_rank] = None
+                    return None
+
+                device = {
+                    name: getattr(tables, name)
+                    for name in (
+                        "blocks",
+                        "block_offsets",
+                        "tile_info",
+                        "row_members",
+                        "col_members",
+                    )
+                }
+                device["nonfinite"] = cupy.zeros(1, dtype=cupy.int32)
+                residual = tables.stats["residual_edges"] > 0
+
+                if residual:
+                    device.update(
+                        {
+                            name: getattr(tables, name)
+                            for name in (
+                                "residual_offsets",
+                                "residual_columns",
+                                "residual_values",
+                            )
+                        }
+                    )
+
+            stream.synchronize()
+        except (cupy.cuda.memory.OutOfMemoryError, OverflowError) as exc:
+            free_bytes, _ = cupy.cuda.runtime.memGetInfo()
+            avail_mib = (
+                int(free_bytes) + int(cupy.get_default_memory_pool().free_bytes())
+            ) / 2**20
+            req_bytes = getattr(exc, "size", None)
+            req_str = (
+                f"{req_bytes / 2**20:.1f} MiB"
+                if isinstance(req_bytes, (int, float))
+                else "unknown"
             )
-            device = {
-                name: getattr(tables, name)
-                for name in (
-                    "blocks",
-                    "block_offsets",
-                    "tile_info",
-                    "row_members",
-                    "col_members",
-                )
-            }
-            device["nonfinite"] = cupy.zeros(1, dtype=cupy.int32)
-            residual = tables.stats["residual_edges"] > 0
-            if residual:
-                device.update(
-                    {
-                        name: getattr(tables, name)
-                        for name in (
-                            "residual_offsets",
-                            "residual_columns",
-                            "residual_values",
-                        )
-                    }
-                )
-        self._compute_stream.synchronize()
+            self._logger.warning(
+                f"Beta double class build fell back to CSR: rank={self._rank} src={src_rank} "
+                f"required={req_str} free={avail_mib:.1f} MiB reason={exc}"
+            )
+            self._bbbb_class_state[src_rank] = None
+            return None
+
         if tables.stats["tiles"] == 0:
             self._bbbb_class_state[src_rank] = None
             self._logger.debug(
@@ -4468,6 +4637,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
                 f"setup={time.perf_counter() - started:.3f}s"
             )
             return None
+
         form = BetaDoubleClass(
             blocks=device["blocks"],
             block_offsets=device["block_offsets"],
@@ -4495,11 +4665,20 @@ class TileGPUResidentHamiltonian(LinearOperator):
         return form
 
     def _alpha_double_class(self, src_rank, view, caches, same_beta):
+        """Lazily build dense-block class tables for alpha-double excitations.
 
+        When the alpha and beta double-excitation graphs and values are
+        identical on this source (verified on GPU by ``unpack_sell``), reuses
+        the already-built ``BetaDoubleClass`` tables to save both build time and
+        HBM. Falls back cleanly to the SELL kernel on native ineligibility or
+        ``OutOfMemoryError``/``OverflowError``.
+        """
         if not (self._aaaa_class_enabled and same_beta):
             return None
+
         if src_rank in self._aaaa_class_state:
             return self._aaaa_class_state[src_rank]
+
         cache = caches.get("aaaa")
         names = (
             "d_alpha4_ptr",
@@ -4508,183 +4687,107 @@ class TileGPUResidentHamiltonian(LinearOperator):
             "d_alpha4_sell_len",
             "d_alpha4_sell_j",
         )
+
         if cache is None or any(view.get(name) is None for name in names):
             self._aaaa_class_state[src_rank] = None
             return None
+
         import cupy  # noqa: PLC0415
 
         from .doubles_classes import double_class_tables, sell_from_csr  # noqa: PLC0415
+        from .kernel_launch import unpack_sell  # noqa: PLC0415
         from .tile_tables import SELL_SLICE_ROWS  # noqa: PLC0415
 
         started = time.perf_counter()
-        self._compute_stream.synchronize()
+        stream = self._planning_stream()
         a0_peer, a1_peer, b0_peer, b1_peer, _, _ = self._rank_tiles[src_rank]
         shared_from_bbbb = False
-        with self._compute_stream:
-            ptr = view["d_alpha4_ptr"][: self._n_a_local + 1].astype(cupy.int64)
-            nnz = int(ptr[-1])
-            lengths = view["d_alpha4_sell_len"][: self._n_a_local].astype(cupy.int64)
-            if not bool(cupy.all(ptr[1:] - ptr[:-1] == lengths)):
-                raise ValueError(
-                    f"source {src_rank}: alpha double CSR and SELL lengths disagree"
+
+        try:
+            with stream:
+                ptr = view["d_alpha4_ptr"][: self._n_a_local + 1]
+                nnz = int(ptr[-1])
+                bbbb_form = self._bbbb_class_state.get(src_rank)
+                bbbb_cache = caches.get("bbbb")
+                can_share_bbbb = (
+                    bbbb_form is not None
+                    and bbbb_cache is not None
+                    and self._aaaa_class_min == self._bbbb_class_min
+                    and self._n_a_local == self._n_b_local
+                    and int(a1_peer - a0_peer) == int(b1_peer - b0_peer)
+                    and np.array_equal(self._alpha_bra, self._beta_bra)
+                    and np.array_equal(
+                        self._alpha_uniq[a0_peer:a1_peer],
+                        self._beta_uniq[b0_peer:b1_peer],
+                    )
+                    and view.get("d_beta4_ptr") is not None
+                    and view.get("d_beta4_j") is not None
+                    and ptr.shape == view["d_beta4_ptr"].shape
+                    and view["d_alpha4_j"].shape == view["d_beta4_j"].shape
+                    and bbbb_cache.size == nnz
                 )
 
-            starts = cupy.zeros(nnz + 1, dtype=cupy.int64)
-            cupy.add.at(starts, ptr[1:-1], 1)
-            rows = cupy.cumsum(starts[:nnz])
-            k = cupy.arange(nnz, dtype=cupy.int64) - ptr[rows]
-            off = view["d_alpha4_sell_off"].astype(cupy.int64)
-            slot = (
-                off[rows // SELL_SLICE_ROWS]
-                + k * SELL_SLICE_ROWS
-                + rows % SELL_SLICE_ROWS
-            )
-            values = cache[slot]
-            bbbb_form = self._bbbb_class_state.get(src_rank)
-            bbbb_cache = caches.get("bbbb")
-            can_share_bbbb = (
-                bbbb_form is not None
-                and bbbb_cache is not None
-                and self._aaaa_class_min == self._bbbb_class_min
-                and self._n_a_local == self._n_b_local
-                and int(a1_peer - a0_peer) == int(b1_peer - b0_peer)
-                and np.array_equal(self._alpha_bra, self._beta_bra)
-                and np.array_equal(
-                    self._alpha_uniq[a0_peer:a1_peer],
-                    self._beta_uniq[b0_peer:b1_peer],
+                # Pre-check HBM (device free + CuPy pool free) before allocating
+                # the temporary unpacked CSR values buffer so an oversized tile
+                # falls back to SELL cleanly rather than stressing the allocator.
+                values_bytes = nnz * 8
+                free_bytes, total_bytes = cupy.cuda.runtime.memGetInfo()
+                avail_bytes = int(free_bytes) + int(
+                    cupy.get_default_memory_pool().free_bytes()
                 )
-                and (
-                    (
-                        view.get("d_beta4_ptr") is not None
-                        and view.get("d_beta4_j") is not None
-                        and int(view["d_alpha4_ptr"].data.ptr)
-                        == int(view["d_beta4_ptr"].data.ptr)
-                        and int(view["d_alpha4_j"].data.ptr)
-                        == int(view["d_beta4_j"].data.ptr)
-                    )
-                    or (
-                        view.get("d_beta4_ptr") is not None
-                        and view.get("d_beta4_j") is not None
-                        and view["d_alpha4_ptr"].shape == view["d_beta4_ptr"].shape
-                        and view["d_alpha4_j"].shape == view["d_beta4_j"].shape
-                        and bool(
-                            cupy.array_equal(view["d_alpha4_ptr"], view["d_beta4_ptr"])
-                        )
-                        and bool(
-                            cupy.array_equal(view["d_alpha4_j"], view["d_beta4_j"])
-                        )
-                    )
-                )
-                and values.shape == bbbb_cache.shape
-                and bool(cupy.array_equal(values, bbbb_cache))
-            )
-            if can_share_bbbb:
-                shared_from_bbbb = True
-                residual = leftover = None
-                has_res = bbbb_form.residual_values is not None
 
-                if has_res and self._aaaa_leftover_xt:
-                    leftover = (
-                        bbbb_form.residual_offsets,
-                        bbbb_form.residual_columns,
-                        bbbb_form.residual_values,
+                if values_bytes > avail_bytes:
+                    raise cupy.cuda.memory.OutOfMemoryError(
+                        values_bytes, int(total_bytes)
                     )
 
-                    if self._aaaa_slab_identity is None:
-                        self._aaaa_slab_identity = cupy.arange(
-                            self._aaaa_class_slab, dtype=cupy.int32
-                        )
-                elif has_res:
-                    residual = sell_from_csr(
-                        bbbb_form.residual_offsets,
-                        bbbb_form.residual_columns,
-                        bbbb_form.residual_values,
-                        xp=cupy,
-                        slice_rows=SELL_SLICE_ROWS,
+                values = cupy.empty(nnz, dtype=cupy.float64)
+                flags = cupy.zeros(1, dtype=cupy.int32)
+                unpack_sell(
+                    ptr.data.ptr,
+                    view["d_alpha4_sell_off"].data.ptr,
+                    view["d_alpha4_sell_len"].data.ptr,
+                    cache.data.ptr,
+                    values.data.ptr,
+                    self._n_a_local,
+                    view["d_alpha4_j"].data.ptr,
+                    view["d_beta4_ptr"].data.ptr if can_share_bbbb else 0,
+                    view["d_beta4_j"].data.ptr if can_share_bbbb else 0,
+                    bbbb_cache.data.ptr if can_share_bbbb else 0,
+                    flags.data.ptr,
+                    stream.ptr,
+                )
+                # unpack_sell bit 0: CSR/SELL row-length mismatch (corrupt table);
+                # bit 1: alpha4 differs from beta4, so bbbb_form cannot be shared.
+                status = int(flags.get()[0])
+
+                if status & 1:
+                    raise ValueError(
+                        f"source {src_rank}: alpha double CSR and SELL lengths disagree"
                     )
 
-                if self._aaaa_class_scratch is None:
-                    slab = self._aaaa_class_slab
-                    n_xt = slab * int(self._n_a_peer_max)
-                    n_yt = slab * int(self._n_a_local)
-                    buf = self._get_shared_arm_scratch(n_xt + n_yt)
-                    self._aaaa_class_scratch = (buf[:n_xt], buf[n_xt : n_xt + n_yt])
-
-                classes = BetaDoubleClass(
-                    blocks=bbbb_form.blocks,
-                    block_offsets=bbbb_form.block_offsets,
-                    tile_info=bbbb_form.tile_info,
-                    row_members=bbbb_form.row_members,
-                    col_members=bbbb_form.col_members,
-                    nonfinite=bbbb_form.nonfinite,
-                    num_tiles=int(bbbb_form.num_tiles),
-                    alpha_group=self._bbbb_class_alpha_group,
-                    residual_offsets=None,
-                    residual_columns=None,
-                    residual_values=None,
-                )
-                form = AlphaDoubleClass(
-                    classes=classes,
-                    xt=self._aaaa_class_scratch[0],
-                    yt=self._aaaa_class_scratch[1],
-                    slab=self._aaaa_class_slab,
-                    n_alpha_src=int(a1_peer - a0_peer),
-                    residual=residual,
-                    leftover=leftover,
-                    slab_identity=self._aaaa_slab_identity,
-                )
-
-                if has_res:
-                    residual_edges = int(bbbb_form.residual_values.size)
-                else:
-                    residual_edges = 0
-
-                stats = {
-                    "classes": 0,
-                    "tiles": int(bbbb_form.num_tiles),
-                    "class_edges": 0,
-                    "residual_edges": residual_edges,
-                    "fill": 0.0,
-                }
-
-                if residual is None:
-                    nbytes = 0
-                else:
-                    nbytes = sum(int(a.nbytes) for a in residual)
-            else:
-                tables = double_class_tables(
-                    ptr,
-                    view["d_alpha4_j"],
-                    values,
-                    self._d_alpha_uniq[self._a0 : self._a0 + self._n_a_local],
-                    self._d_alpha_uniq[a0_peer:a1_peer],
-                    self._aaaa_class_min,
-                    xp=cupy,
-                )
-                stats = tables.stats
-
-                if tables.stats["tiles"] == 0:
-                    form = None
-                    nbytes = 0
-                else:
+                if can_share_bbbb and not (status & 2):
+                    del values
+                    shared_from_bbbb = True
                     residual = leftover = None
+                    has_res = bbbb_form.residual_values is not None
 
-                    if tables.stats["residual_edges"] > 0 and self._aaaa_leftover_xt:
+                    if has_res and self._aaaa_leftover_xt:
                         leftover = (
-                            tables.residual_offsets,
-                            tables.residual_columns,
-                            tables.residual_values,
+                            bbbb_form.residual_offsets,
+                            bbbb_form.residual_columns,
+                            bbbb_form.residual_values,
                         )
 
                         if self._aaaa_slab_identity is None:
-                            self._aaaa_slab_identity = cupy.arange(
-                                self._aaaa_class_slab, dtype=cupy.int32
+                            self._aaaa_slab_identity = cupy.asarray(
+                                np.arange(self._aaaa_class_slab, dtype=np.int32)
                             )
-                    elif tables.stats["residual_edges"] > 0:
+                    elif has_res:
                         residual = sell_from_csr(
-                            tables.residual_offsets,
-                            tables.residual_columns,
-                            tables.residual_values,
+                            bbbb_form.residual_offsets,
+                            bbbb_form.residual_columns,
+                            bbbb_form.residual_values,
                             xp=cupy,
                             slice_rows=SELL_SLICE_ROWS,
                         )
@@ -4694,19 +4797,16 @@ class TileGPUResidentHamiltonian(LinearOperator):
                         n_xt = slab * int(self._n_a_peer_max)
                         n_yt = slab * int(self._n_a_local)
                         buf = self._get_shared_arm_scratch(n_xt + n_yt)
-                        self._aaaa_class_scratch = (
-                            buf[:n_xt],
-                            buf[n_xt : n_xt + n_yt],
-                        )
+                        self._aaaa_class_scratch = (buf[:n_xt], buf[n_xt : n_xt + n_yt])
 
                     classes = BetaDoubleClass(
-                        blocks=tables.blocks,
-                        block_offsets=tables.block_offsets,
-                        tile_info=tables.tile_info,
-                        row_members=tables.row_members,
-                        col_members=tables.col_members,
-                        nonfinite=cupy.zeros(1, dtype=cupy.int32),
-                        num_tiles=int(tables.stats["tiles"]),
+                        blocks=bbbb_form.blocks,
+                        block_offsets=bbbb_form.block_offsets,
+                        tile_info=bbbb_form.tile_info,
+                        row_members=bbbb_form.row_members,
+                        col_members=bbbb_form.col_members,
+                        nonfinite=bbbb_form.nonfinite,
+                        num_tiles=int(bbbb_form.num_tiles),
                         alpha_group=self._bbbb_class_alpha_group,
                         residual_offsets=None,
                         residual_columns=None,
@@ -4722,24 +4822,146 @@ class TileGPUResidentHamiltonian(LinearOperator):
                         leftover=leftover,
                         slab_identity=self._aaaa_slab_identity,
                     )
-                    nbytes = sum(
-                        int(a.nbytes)
-                        for a in (
-                            tables.blocks,
-                            tables.block_offsets,
-                            tables.tile_info,
-                            tables.row_members,
-                            tables.col_members,
-                        )
+
+                    if has_res:
+                        residual_edges = int(bbbb_form.residual_values.size)
+                    else:
+                        residual_edges = 0
+
+                    stats = {
+                        "classes": 0,
+                        "tiles": int(bbbb_form.num_tiles),
+                        "class_edges": 0,
+                        "residual_edges": residual_edges,
+                        "fill": 0.0,
+                    }
+
+                    if residual is None:
+                        nbytes = 0
+                    else:
+                        nbytes = sum(int(a.nbytes) for a in residual)
+                else:
+                    tables = double_class_tables(
+                        ptr,
+                        view["d_alpha4_j"],
+                        values,
+                        self._d_alpha_uniq[self._a0 : self._a0 + self._n_a_local],
+                        self._d_alpha_uniq[a0_peer:a1_peer],
+                        self._aaaa_class_min,
+                        xp=cupy,
+                        unique_edges=True,
+                        allow_cupy_fallback=False,
                     )
+                    del values
 
-                    if form.residual is not None:
-                        nbytes += sum(int(a.nbytes) for a in form.residual)
+                    if tables is None:
+                        self._logger.warning(
+                            f"Alpha double classes skipped (native eligibility exceeded), falling back to SELL: "
+                            f"rank={self._rank} src={src_rank}"
+                        )
+                        self._aaaa_class_state[src_rank] = None
+                        return None
 
-                    if form.leftover is not None:
-                        nbytes += sum(int(a.nbytes) for a in form.leftover)
+                    stats = tables.stats
 
-        self._compute_stream.synchronize()
+                    if tables.stats["tiles"] == 0:
+                        form = None
+                        nbytes = 0
+                    else:
+                        residual = leftover = None
+
+                        if (
+                            tables.stats["residual_edges"] > 0
+                            and self._aaaa_leftover_xt
+                        ):
+                            leftover = (
+                                tables.residual_offsets,
+                                tables.residual_columns,
+                                tables.residual_values,
+                            )
+
+                            if self._aaaa_slab_identity is None:
+                                self._aaaa_slab_identity = cupy.asarray(
+                                    np.arange(self._aaaa_class_slab, dtype=np.int32)
+                                )
+                        elif tables.stats["residual_edges"] > 0:
+                            residual = sell_from_csr(
+                                tables.residual_offsets,
+                                tables.residual_columns,
+                                tables.residual_values,
+                                xp=cupy,
+                                slice_rows=SELL_SLICE_ROWS,
+                            )
+
+                        if self._aaaa_class_scratch is None:
+                            slab = self._aaaa_class_slab
+                            n_xt = slab * int(self._n_a_peer_max)
+                            n_yt = slab * int(self._n_a_local)
+                            buf = self._get_shared_arm_scratch(n_xt + n_yt)
+                            self._aaaa_class_scratch = (
+                                buf[:n_xt],
+                                buf[n_xt : n_xt + n_yt],
+                            )
+
+                        classes = BetaDoubleClass(
+                            blocks=tables.blocks,
+                            block_offsets=tables.block_offsets,
+                            tile_info=tables.tile_info,
+                            row_members=tables.row_members,
+                            col_members=tables.col_members,
+                            nonfinite=cupy.zeros(1, dtype=cupy.int32),
+                            num_tiles=int(tables.stats["tiles"]),
+                            alpha_group=self._bbbb_class_alpha_group,
+                            residual_offsets=None,
+                            residual_columns=None,
+                            residual_values=None,
+                        )
+                        form = AlphaDoubleClass(
+                            classes=classes,
+                            xt=self._aaaa_class_scratch[0],
+                            yt=self._aaaa_class_scratch[1],
+                            slab=self._aaaa_class_slab,
+                            n_alpha_src=int(a1_peer - a0_peer),
+                            residual=residual,
+                            leftover=leftover,
+                            slab_identity=self._aaaa_slab_identity,
+                        )
+                        nbytes = sum(
+                            int(a.nbytes)
+                            for a in (
+                                tables.blocks,
+                                tables.block_offsets,
+                                tables.tile_info,
+                                tables.row_members,
+                                tables.col_members,
+                            )
+                        )
+
+                        if form.residual is not None:
+                            nbytes += sum(int(a.nbytes) for a in form.residual)
+
+                        if form.leftover is not None:
+                            nbytes += sum(int(a.nbytes) for a in form.leftover)
+
+            stream.synchronize()
+        except (cupy.cuda.memory.OutOfMemoryError, OverflowError) as exc:
+            free_bytes, _ = cupy.cuda.runtime.memGetInfo()
+            avail_mib = (
+                int(free_bytes) + int(cupy.get_default_memory_pool().free_bytes())
+            ) / 2**20
+            req_bytes = getattr(exc, "size", None)
+            req_str = (
+                f"{req_bytes / 2**20:.1f} MiB"
+                if isinstance(req_bytes, (int, float))
+                else "unknown"
+            )
+            self._logger.warning(
+                f"Alpha double class build fell back to SELL: rank={self._rank} src={src_rank} "
+                f"required={req_str} free={avail_mib:.1f} MiB reason={exc}"
+            )
+            self._aaaa_class_state[src_rank] = None
+            return None
+
         self._aaaa_class_state[src_rank] = form
 
         if self._aaaa_class_scratch is None:
@@ -4886,7 +5108,30 @@ class TileGPUResidentHamiltonian(LinearOperator):
             (self._n_b_local, self._n_a_local), dtype=cupy.float64
         )
 
-    def _matvec(self, v, *, out=None):  # noqa: D401
+    def _reset_sparse_probe(self, *, warmup=False):
+        """Reset the sparse-input probe threshold; ``warmup=True`` forces the dense path."""
+        self._sparse_limit = 0 if warmup else probe_limit(self._grid, self._sparse_mode)
+
+    def _assert_mpi_thread_safe(self) -> None:
+        """Fail fast before an MPI collective if running on a worker thread without THREAD_MULTIPLE."""
+        if (
+            self._comm.Get_size() <= 1
+            or isinstance(self._comm, LocalComm)
+            or threading.current_thread() is threading.main_thread()
+        ):
+            return
+
+        mpi = getattr(self, "_MPI", None)
+
+        if mpi is None:
+            from mpi4py import MPI as mpi  # noqa: PLC0415
+
+        if mpi.Query_thread() < mpi.THREAD_MULTIPLE:
+            raise RuntimeError(
+                "MPI collective attempted on non-main thread without MPI_THREAD_MULTIPLE"
+            )
+
+    def _matvec(self, v, *, out=None, allow_sparse_probe: bool = True):  # noqa: D401
 
         v_arr, v_is_device = self._matvec_input(v, out)
         self._matvec_call_idx += 1
@@ -4902,19 +5147,61 @@ class TileGPUResidentHamiltonian(LinearOperator):
         self._recorder = recorder
         d_v, d_out, alias_ok = self._stage(v_arr, v_is_device, out, recorder)
         building_caches = not self._caches_built
+
         if building_caches and not self._host_arms and self._d_term_header is None:
             self._upload_term_tables(_operator_tables(self._hsub.spmv))
+
         _dbg_v_fingerprint(d_v, self._comm, self._rank, self._matvec_call_idx)
         self._debug_input_norm(d_v)
         recorder.compute_started = time.perf_counter()
-        self._launch_own_tile(d_v, d_out)
-        recorder.checkpoint("diag", d_out)
-        self._exchange(d_v, d_out, recorder)
+        sparse = None
+
+        if self._sparse_limit and allow_sparse_probe:
+            self._assert_mpi_thread_safe()
+            sparse = gather_sparse(self, d_v, self._sparse_limit, recorder.timing)
+            if sparse is None and self._sparse_mode == "auto":
+                # In auto mode, stop probing after the first dense vector so
+                # steady-state iterations do not pay per-matvec MPI probe costs.
+                self._sparse_limit = 0
+
+        recorder.timing["sparse_input"] = sparse is not None
+
+        if sparse is None:
+            self._launch_own_tile(d_v, d_out)
+            recorder.checkpoint("diag", d_out)
+            if getattr(self, "_backend_name", "") != "nccl":
+                self._assert_mpi_thread_safe()
+            self._exchange(d_v, d_out, recorder)
+        else:
+            for source in sorted(self._sources_2d):
+                same_alpha, same_beta = self._same_coordinates(source)
+                self._run_source(
+                    source,
+                    d_v,
+                    d_out,
+                    self._tile_columns(source),
+                    self._tile_rows(source),
+                    same_alpha,
+                    same_beta,
+                    source == self._rank and self._has_diag,
+                    label="sparse",
+                    sparse=sparse,
+                )
+
         recorder.compute_done()
         recorder.finish(d_v, d_out)
         result = self._unstage(d_out, out, alias_ok, recorder)
         recorder.finish_arms()
         self._finish_cache_build(building_caches)
+
+        if self._release_class_scratch:
+            # Return temporary double-class build buffers to CUDA before the
+            # caller (e.g., PRIMME) measures free HBM or allocates basis vectors.
+            import cupy  # noqa: PLC0415
+
+            cupy.get_default_memory_pool().free_all_blocks()
+            self._release_class_scratch = False
+
         recorder.timing["caches_built_this_call"] = bool(building_caches)
         self._record_matvec(recorder)
         return result
@@ -5026,6 +5313,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
         add_diag,
         n_alpha_compact=None,
         label="",
+        sparse=None,
     ):
 
         import cupy  # noqa: PLC0415
@@ -5046,6 +5334,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
             same_beta=same_beta,
             add_diag=add_diag,
             stream_handle=int(self._compute_stream.ptr),
+            sparse=sparse,
         )
         with self._compute_stream:
             end = cupy.cuda.Event()
@@ -5364,6 +5653,7 @@ class TileGPUResidentHamiltonian(LinearOperator):
 
         if not building_caches:
             return
+        self._assert_mpi_thread_safe()
         failed = (
             self._d_build_error is not None and int(self._d_build_error.get()[0]) != 0
         )

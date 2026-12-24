@@ -10,6 +10,8 @@
 # copyright notice, and modified files need to carry a notice indicating
 # that they have been altered from the originals.
 
+"""Tile classification, 2D process-grid helpers, and distributed Hamiltonian wrapper."""
+
 from enum import IntEnum
 
 import numpy as np
@@ -22,6 +24,7 @@ class TileClass(IntEnum):
     MIXED = 3
 
 
+# Host copy of the 7x4 single-qubit operator matrix-element lookup table.
 _OPER_ELEMS_HOST = np.array(
     [
         1,
@@ -58,30 +61,36 @@ _OPER_ELEMS_HOST = np.array(
 
 
 def _split_ranges_even(n: int, parts: int) -> list[tuple[int, int]]:
-
+    """Partition ``range(n)`` into ``parts`` contiguous slices differing in length by <= 1."""
     base, rem = divmod(int(n), int(parts))
     ranges = []
     start = 0
+
     for i_part in range(int(parts)):
         stop = start + base + (1 if i_part < rem else 0)
         ranges.append((start, stop))
         start = stop
+
     return ranges
 
 
 def _default_2d_process_grid(size: int) -> tuple[int, int]:
-
+    """Return the most square ``(p_alpha, p_beta)`` factorization of ``size``."""
     best = (1, int(size))
     best_gap = int(size) - 1
     root = int(np.sqrt(size))
+
     for p_alpha in range(1, root + 1):
         if size % p_alpha:
             continue
+
         p_beta = size // p_alpha
         gap = abs(p_beta - p_alpha)
+
         if gap < best_gap:
             best = (p_alpha, p_beta)
             best_gap = gap
+
     return best
 
 
@@ -97,7 +106,7 @@ def DistributedMPIGPUHamiltonian(
     using the alpha and beta strings stored in ``hsub``. Use the returned operator
     with ``distributed_primme_eigsh`` for distributed eigensolving.
 
-    The subspace must be ``fq.Subspace([alpha_strs, beta_strs])``, a tensor product,
+    The subspace must be ``fq.Subspace([alpha_strs, beta_strs])``, a tensor-product
     subspace with alpha in the low qubits and beta in the high qubits. Each spin-sector
     supports 1–128 orbitals and must have a fixed electron count. Use at least two occupied
     orbitals per half string; smaller occupations are outside verified GPU support and may
@@ -148,6 +157,7 @@ def DistributedMPIGPUHamiltonian(
         raise ValueError(f"layout={layout!r} not supported")
 
     subspace = hsub.spmv.subspace
+
     if not getattr(subspace, "half_strs_mode", 0):
         raise ValueError(
             "DistributedMPIGPUHamiltonian requires a half-string Subspace. "
@@ -155,9 +165,17 @@ def DistributedMPIGPUHamiltonian(
         )
 
     from .dist_matvec_tile_resident import (  # noqa: PLC0415
+        TILE_MAX_KEY_WORDS,
         TileGPUResidentHamiltonian,
     )
 
-    return TileGPUResidentHamiltonian(
-        hsub, subspace.alpha_strs, subspace.beta_strs, **kwargs
-    )
+    if (
+        hasattr(subspace, "to_alpha_beta_arrays")
+        and max(subspace.num_alpha_qubits, subspace.width - subspace.num_alpha_qubits)
+        <= 64 * TILE_MAX_KEY_WORDS
+    ):
+        alpha, beta = subspace.to_alpha_beta_arrays()
+    else:
+        alpha, beta = subspace.alpha_strs, subspace.beta_strs
+
+    return TileGPUResidentHamiltonian(hsub, alpha, beta, **kwargs)

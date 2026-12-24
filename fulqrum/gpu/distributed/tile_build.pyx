@@ -18,24 +18,70 @@ import numpy as np
 cimport numpy as np
 
 from cython.parallel cimport prange
+from libc.math cimport isnan
+from openmp cimport omp_get_max_threads
+
 
 cdef extern from "../../core/src/checked_size.hpp":
     size_t checked_multiply(size_t, size_t) except +
     size_t checked_add(size_t, size_t) except +
     I checked_index[I](size_t) except +
 
+
 cdef extern from "../../core/src/key_words.hpp":
     size_t power_of_two_at_least(size_t) except +
+
 
 cdef extern from *:
     int __builtin_popcountll(unsigned long long x) nogil
     int __builtin_ctzll(unsigned long long x) nogil
 
+
 DEF _EMPTY = 0xFFFFFFFFFFFFFFFF
 
 
-cdef inline unsigned long long _hash64(unsigned long long x) noexcept nogil:
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def host_diagonal_argmin(const double[::1] diagonal):
+    """Find the first minimum in tile order, propagating NaNs like NumPy."""
+    cdef Py_ssize_t count = diagonal.shape[0]
+    if not count:
+        raise ValueError("cannot minimize an empty diagonal")
 
+    cdef Py_ssize_t width = max(16384, (count - 1) // omp_get_max_threads() + 1)
+    cdef Py_ssize_t blocks = (count - 1) // width + 1
+    cdef Py_ssize_t[::1] indices = np.empty(blocks, dtype=np.intp)
+    cdef Py_ssize_t block, first, best, index
+
+    for block in prange(
+        blocks,
+        nogil=True,
+        schedule="static",
+        use_threads_if=count >= 262144,
+    ):
+        first = block * width
+        best = first
+        for index in range(first, min(first + width, count)):
+            if isnan(diagonal[index]):
+                best = index
+                break
+            if diagonal[index] < diagonal[best]:
+                best = index
+        indices[block] = best
+
+    best = indices[0]
+    for block in range(1, blocks):
+        index = indices[block]
+        if isnan(diagonal[best]):
+            break
+        if isnan(diagonal[index]) or diagonal[index] < diagonal[best]:
+            best = index
+
+    return best
+
+
+cdef inline unsigned long long _hash64(unsigned long long x) noexcept nogil:
+    """SplitMix64 finalizer for open-addressed source-string lookup."""
     x = (x ^ (x >> 30)) * <unsigned long long>0xbf58476d1ce4e5b9
     x = (x ^ (x >> 27)) * <unsigned long long>0x94d049bb133111eb
     x = x ^ (x >> 31)
@@ -50,19 +96,17 @@ cdef inline int _ht_get(
     unsigned long long hmask,
     unsigned long long key,
 ) noexcept nogil:
-
-
+    """Linear-probing lookup returning the source column index or -1."""
     cdef Py_ssize_t slot = <Py_ssize_t>(_hash64(key) & hmask)
     while True:
         if ht_keys[slot] == key:
             return ht_vals[slot]
-        if ht_keys[slot] == <unsigned long long>_EMPTY:
+        if ht_vals[slot] < 0:
             return -1
         slot = (slot + 1) & hmask
 
 
 cdef _empty_payload(object ptr_arr):
-
     return (
         ptr_arr,
         np.zeros(1, dtype=np.int32),
@@ -81,8 +125,7 @@ def build_tile_flip_csr_dense(
     int popcount,
     int nthreads,
 ):
-
-
+    """Build a CSR connection table for pairs with XOR Hamming distance ``popcount``."""
     cdef Py_ssize_t n_bra = bra.shape[0]
     cdef Py_ssize_t n_src = src.shape[0]
     cdef Py_ssize_t r, s, pos, nnz
@@ -96,7 +139,10 @@ def build_tile_flip_csr_dense(
 
     checked_index[np.int32_t](n_src)
     checked_multiply(checked_add(n_bra, 1), sizeof(np.int64_t))
-    ptr_arr = np.zeros(checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64)
+    ptr_arr = np.zeros(
+        checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64
+    )
+
     if n_bra == 0 or n_src == 0:
         return _empty_payload(ptr_arr)
     if nthreads < 1:
@@ -106,6 +152,7 @@ def build_tile_flip_csr_dense(
     counts_arr = np.zeros(n_bra, dtype=np.int32)
     counts = counts_arr
 
+    # Pass 1: count matching source columns per bra row.
     for r in prange(n_bra, nogil=True, schedule="static", num_threads=nthreads):
         b = bra[r]
         cnt = 0
@@ -120,6 +167,7 @@ def build_tile_flip_csr_dense(
         running = checked_index[np.int64_t](checked_add(running, c))
     mv_ptr[n_bra] = running
     nnz = running
+
     if nnz == 0:
         return _empty_payload(ptr_arr)
 
@@ -135,6 +183,7 @@ def build_tile_flip_csr_dense(
     mv_p2 = p2_arr
     mv_p3 = p3_arr
 
+    # Pass 2: record matching column indices and sorted flipped bit positions.
     for r in prange(n_bra, nogil=True, schedule="static", num_threads=nthreads):
         b = bra[r]
         pos = mv_ptr[r]
@@ -167,9 +216,9 @@ def build_tile_flip_csr_masks(
     np.uint64_t[::1] mask_vals,
     np.uint8_t[:, ::1] mask_pos,
     int nthreads,
+    bint exists_only=False,
 ):
-
-
+    """Build a CSR connection table by probing ``bra ^ mask`` in a hash table of ``src``."""
     cdef Py_ssize_t n_bra = bra.shape[0]
     cdef Py_ssize_t n_src = src.shape[0]
     cdef Py_ssize_t n_masks = mask_vals.shape[0]
@@ -184,36 +233,63 @@ def build_tile_flip_csr_masks(
     cdef np.uint64_t[::1] ht_keys
 
     checked_index[np.int32_t](n_src)
-    checked_multiply(checked_add(n_bra, 1), sizeof(np.int64_t))
-    ptr_arr = np.zeros(checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64)
+    if not exists_only:
+        checked_multiply(checked_add(n_bra, 1), sizeof(np.int64_t))
+        ptr_arr = np.zeros(
+            checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64
+        )
+        mv_ptr = ptr_arr
+
     if n_bra == 0 or n_src == 0 or n_masks == 0:
+        if exists_only:
+            return False
         return _empty_payload(ptr_arr)
+
     if nthreads < 1:
         nthreads = 1
-    mv_ptr = ptr_arr
 
     checked_index[np.int32_t](n_masks)
-    if mask_pos.shape[0] != n_masks or mask_pos.shape[1] != 4:
+    if not exists_only and (
+        mask_pos is None or mask_pos.shape[0] != n_masks or mask_pos.shape[1] != 4
+    ):
         raise ValueError("Mask positions must have shape (number of masks, 4)")
-    cap = checked_index[Py_ssize_t](power_of_two_at_least(checked_multiply(3, n_src)))
+
+    # Build an open-addressed hash table over source strings (load factor <= 1/3).
+    cap = checked_index[Py_ssize_t](
+        power_of_two_at_least(checked_multiply(3, n_src))
+    )
     checked_multiply(cap, sizeof(np.uint64_t) + sizeof(np.int32_t))
     hmask = <unsigned long long>(cap - 1)
     keys_arr = np.full(cap, np.uint64(_EMPTY), dtype=np.uint64)
     vals_arr = np.full(cap, np.int32(-1), dtype=np.int32)
     ht_keys = keys_arr
     ht_vals = vals_arr
+
     with nogil:
         for i in range(n_src):
             kv = src[i]
             slot = _hash64(kv) & hmask
-            while ht_keys[slot] != <unsigned long long>_EMPTY:
+            while ht_vals[slot] >= 0:
                 slot = (slot + 1) & hmask
             ht_keys[slot] = kv
             ht_vals[slot] = <np.int32_t>i
 
+    if exists_only:
+        idx = -1
+        with nogil:
+            for r in range(n_bra):
+                for m in range(n_masks):
+                    idx = _ht_get(ht_keys, ht_vals, hmask, bra[r] ^ mask_vals[m])
+                    if idx >= 0:
+                        break
+                if idx >= 0:
+                    break
+        return idx >= 0
+
     counts_arr = np.zeros(n_bra, dtype=np.int32)
     counts = counts_arr
 
+    # Pass 1: count mask hits per bra row.
     for r in prange(n_bra, nogil=True, schedule="static", num_threads=nthreads):
         b = bra[r]
         cnt = 0
@@ -229,6 +305,7 @@ def build_tile_flip_csr_masks(
         running = checked_index[np.int64_t](checked_add(running, c))
     mv_ptr[n_bra] = running
     nnz = running
+
     if nnz == 0:
         return _empty_payload(ptr_arr)
 
@@ -244,6 +321,7 @@ def build_tile_flip_csr_masks(
     mv_p2 = p2_arr
     mv_p3 = p3_arr
 
+    # Pass 2: fill column indices and precomputed flip positions from mask_pos.
     for r in prange(n_bra, nogil=True, schedule="static", num_threads=nthreads):
         b = bra[r]
         pos = mv_ptr[r]
@@ -269,8 +347,7 @@ def tile_has_popcount(
     int popcount,
     int nthreads,
 ):
-
-
+    """Return True if any (bra, src) pair has XOR popcount equal to ``popcount``."""
     cdef Py_ssize_t n_bra = bra.shape[0]
     cdef Py_ssize_t n_src = src.shape[0]
     cdef Py_ssize_t r, s
@@ -298,9 +375,11 @@ def tile_has_popcount(
 
 
 cdef inline int _words_popcount(
-    const np.uint64_t* a, const np.uint64_t* b, int words
+    const np.uint64_t* a,
+    const np.uint64_t* b,
+    int words,
 ) noexcept nogil:
-
+    """Return the XOR Hamming distance between two multi-word bitstrings."""
     cdef int w, total = 0
     for w in range(words):
         total = total + __builtin_popcountll(a[w] ^ b[w])
@@ -308,7 +387,7 @@ cdef inline int _words_popcount(
 
 
 def _word_rows(object strings, str name):
-
+    """Validate and return a contiguous 2D uint64 array of shape ``(N, words)``."""
     array = np.ascontiguousarray(strings, dtype=np.uint64)
     if array.ndim != 2 or array.shape[1] < 1:
         raise ValueError(f"{name} must have shape (N, words); got {np.shape(array)}")
@@ -323,12 +402,12 @@ def build_tile_flip_csr_dense_words(
     int popcount,
     int nthreads,
 ):
-
-
+    """Multi-word variant of ``build_tile_flip_csr_dense`` for >64-qubit sectors."""
     bra_arr = _word_rows(bra_strings, "bra strings")
     src_arr = _word_rows(src_strings, "source strings")
     if bra_arr.shape[1] != src_arr.shape[1]:
         raise ValueError("bra and source strings must have the same number of words")
+
     cdef np.uint64_t[:, ::1] bra = bra_arr
     cdef np.uint64_t[:, ::1] src = src_arr
     cdef int words = bra.shape[1]
@@ -345,7 +424,10 @@ def build_tile_flip_csr_dense_words(
 
     checked_index[np.int32_t](n_src)
     checked_multiply(checked_add(n_bra, 1), sizeof(np.int64_t))
-    ptr_arr = np.zeros(checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64)
+    ptr_arr = np.zeros(
+        checked_index[Py_ssize_t](checked_add(n_bra, 1)), dtype=np.int64
+    )
+
     if n_bra == 0 or n_src == 0:
         return _empty_payload(ptr_arr)
     if nthreads < 1:
@@ -355,6 +437,7 @@ def build_tile_flip_csr_dense_words(
     counts_arr = np.zeros(n_bra, dtype=np.int32)
     counts = counts_arr
 
+    # Pass 1: count matching source columns per bra row.
     for r in prange(n_bra, nogil=True, schedule="static", num_threads=nthreads):
         cnt = 0
         for s in range(n_src):
@@ -368,6 +451,7 @@ def build_tile_flip_csr_dense_words(
         running = checked_index[np.int64_t](checked_add(running, c))
     mv_ptr[n_bra] = running
     nnz = running
+
     if nnz == 0:
         return _empty_payload(ptr_arr)
 
@@ -380,6 +464,7 @@ def build_tile_flip_csr_dense_words(
     mv_p2 = p_arr[2]
     mv_p3 = p_arr[3]
 
+    # Pass 2: fill column indices and global bit positions (64 * word + bit).
     for r in prange(n_bra, nogil=True, schedule="static", num_threads=nthreads):
         pos = mv_ptr[r]
         for s in range(n_src):
@@ -419,12 +504,12 @@ def tile_has_popcount_words(
     int popcount,
     int nthreads,
 ):
-
-
+    """Multi-word variant of ``tile_has_popcount`` for >64-qubit sectors."""
     bra_arr = _word_rows(bra_strings, "bra strings")
     src_arr = _word_rows(src_strings, "source strings")
     if bra_arr.shape[1] != src_arr.shape[1]:
         raise ValueError("bra and source strings must have the same number of words")
+
     cdef np.uint64_t[:, ::1] bra = bra_arr
     cdef np.uint64_t[:, ::1] src = src_arr
     cdef int words = bra.shape[1]
