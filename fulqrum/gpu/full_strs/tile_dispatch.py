@@ -36,14 +36,14 @@ def halves(keys, words):
 
 
 def union_strings(comm, strings):
-    """Collectively return the sorted unique strings across all ranks."""
+    """Collectively return the different strings of all ranks, ascending."""
     gathered = comm.allgather(strings)
     joined = np.concatenate(gathered) if gathered else strings[:0]
     return unique_w(joined)[0]
 
 
 def may_be_product(comm, keys, words):
-    """Return False if total keys are fewer than ``n_alpha * n_beta`` (cannot be a full product)."""
+    """Return False if the keys are too few to pair every alpha string with every beta string."""
     module = host_module(words)
 
     def strings():
