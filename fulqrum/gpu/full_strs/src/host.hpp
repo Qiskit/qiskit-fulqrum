@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "bitmap_index.hpp"
 #include "chunks.hpp"
 #include "coefficients.hpp"
 #include "groups.hpp"
@@ -24,6 +25,7 @@
 #include "keys.hpp"
 #include "rank.hpp"
 #include "reference.hpp"
+#include "strings.hpp"
 
 namespace fq::full_strs
 {

@@ -1,5 +1,5 @@
 from cpython.ref cimport Py_INCREF
-from libc.stdint cimport int32_t, int64_t, uint8_t, uint16_t, uint64_t
+from libc.stdint cimport int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.string cimport memcpy
 from libcpp.pair cimport pair
 from libcpp.memory cimport unique_ptr
@@ -163,6 +163,39 @@ cdef extern from "src/host.hpp":
     cdef cppclass CppTerms "fq::full_strs::OperatorTerms<FQ_W>":
         int64_t num_groups()
 
+    cdef cppclass CppKeyTable "fq::full_strs::KeyTable":
+        vector[int32_t] string_start
+        vector[int32_t] strings
+        vector[uint16_t] orbitals
+        vector[uint32_t] word_start
+        vector[int64_t] cell_start
+        vector[int64_t] num_words
+        vector[int64_t] num_dets
+
+    cdef cppclass CppStringBitmap "fq::full_strs::StringBitmap":
+        vector[int64_t] word_start
+
+    cdef cppclass CppStringList "fq::full_strs::StringList":
+        const uint64_t* strings
+        int64_t num_strings
+        const int64_t* num_dets
+        const int64_t* num_bits
+
+    cdef cppclass CppBitmapIndex "fq::full_strs::BitmapIndex<FQ_W>":
+        CppBitmapIndex(const CppStringList& alpha, const CppStringList& beta, int num_orbitals,
+                       int alpha_kind, int beta_kind) except + nogil
+        void add_dets(const uint64_t* dets, int64_t count) nogil
+        void finish() except + nogil
+        int64_t num_rows
+        CppStringBitmap alpha_bitmap
+        CppStringBitmap beta_bitmap
+        vector[uint32_t] alpha_words
+        vector[uint64_t] beta_words
+        CppKeyTable* tables
+        vector[int32_t] beta_keys
+        int keys_per_beta
+        CppKinds kinds
+
     cdef cppclass CppHost "fq::full_strs::HostOperator<FQ_W, double>":
         CppHost(const QubitOperator_t& op, const uint64_t* keys, int64_t num_rows, int alpha_kind, int beta_kind,
                 int num_slices) except + nogil
@@ -185,6 +218,21 @@ cdef extern from "src/host.hpp":
         CppKeyStore own
         CppTables tables
         vector[double] diagonal
+
+    cdef cppclass CppValues "fq::full_strs::OperatorValues<FQ_W, double>":
+        CppValues(const QubitOperator_t& op, const uint64_t* keys, int64_t num_rows,
+                  const uint64_t* reference) except + nogil
+        CppTables tables
+        vector[double] diagonal
+
+    cdef cppclass CppString "std::array<uint64_t, FQ_W>":
+        pass
+
+    vector[CppString] cpp_unique_strings "fq::full_strs::unique_strings<FQ_W>"(
+        const uint64_t* keys, int64_t num_rows, int spin) except + nogil
+    void cpp_string_ids "fq::full_strs::string_ids<FQ_W>"(
+        const uint64_t* strings, int64_t num_strings, const uint64_t* keys, int64_t num_rows, int spin,
+        int64_t* ids) except + nogil
 
     cdef cppclass CppReference "std::array<uint64_t, 2 * FQ_W>":
         uint64_t& operator[](size_t)
@@ -410,6 +458,127 @@ cdef class HostOperator:
                 else:
                     view[k] = host.term_element(out_data + row_words * k, source_data + row_words * k)
         return values
+
+
+def unique_strings(keys, int spin):
+    """Return sorted unique alpha (``spin=0``) or beta (``spin=1``) strings as uint64 ``(n, W)``."""
+    if spin not in (0, 1):
+        raise ValueError(f"spin must be 0 or 1, got {spin}")
+    cdef cnp.ndarray rows = key_array(keys)
+    cdef const uint64_t* data = <const uint64_t*>cnp.PyArray_DATA(rows)
+    cdef int64_t num_rows = rows.shape[0]
+    cdef vector[CppString] found
+    with nogil:
+        found = cpp_unique_strings(data, num_rows, spin)
+    cdef cnp.ndarray out = np.empty((found.size(), KEY_WORDS), dtype=np.uint64)
+    if found.size():
+        memcpy(cnp.PyArray_DATA(out), found.data(), out.nbytes)
+    return out
+
+
+def string_ids(strings, keys, int spin):
+    """Return the index in ``strings`` for each key's alpha (``spin=0``) or beta (``spin=1``) string."""
+    if spin not in (0, 1):
+        raise ValueError(f"spin must be 0 or 1, got {spin}")
+    cdef cnp.ndarray rows = key_array(keys)
+    cdef cnp.ndarray listed = np.ascontiguousarray(strings, dtype=np.uint64).reshape(-1, KEY_WORDS)
+    cdef cnp.ndarray out = np.empty(rows.shape[0], dtype=np.int64)
+    cdef const uint64_t* string_data = <const uint64_t*>cnp.PyArray_DATA(listed)
+    cdef const uint64_t* data = <const uint64_t*>cnp.PyArray_DATA(rows)
+    cdef int64_t* ids = <int64_t*>cnp.PyArray_DATA(out)
+    cdef int64_t num_strings = listed.shape[0]
+    cdef int64_t num_rows = rows.shape[0]
+    with nogil:
+        cpp_string_ids(string_data, num_strings, data, num_rows, spin, ids)
+    return out
+
+
+cdef CppStringList string_list(tuple arrays):
+    """Return a view of NumPy arrays, which must outlive it."""
+    strings, num_dets, num_bits = arrays
+    cdef cnp.ndarray[uint64_t, ndim=2, mode="c"] words = strings
+    cdef cnp.ndarray[int64_t, ndim=1, mode="c"] dets = num_dets
+    cdef cnp.ndarray[int64_t, ndim=1, mode="c"] bits = num_bits
+    cdef CppStringList out
+    if words.shape[1] != KEY_WORDS or not words.shape[0] == dets.shape[0] == bits.shape[0] > 0:
+        raise ValueError("strings, num_dets and num_bits must have one row for each string")
+    out.strings = <const uint64_t*>cnp.PyArray_DATA(words)
+    out.num_strings = words.shape[0]
+    out.num_dets = <const int64_t*>cnp.PyArray_DATA(dets)
+    out.num_bits = <const int64_t*>cnp.PyArray_DATA(bits)
+    return out
+
+
+cdef class BitmapIndex:
+    """Determinant subspace stored as spin bitmaps and key tables.
+
+    ``alpha`` and ``beta`` are ``(strings, num_dets, num_bits)`` tuples in string-id order:
+    uint64 ``(n, W)`` strings, int64 determinant count per string, and int64 exclusive max
+    opposite-spin id paired with each string. Populate via ``add_dets()``, then call ``finish()``.
+    """
+
+    cdef unique_ptr[CppBitmapIndex] index
+
+    def __cinit__(self, alpha, beta, int num_orbitals, alpha_kind=None, beta_kind=None):
+        cdef CppStringList a = string_list(alpha)
+        cdef CppStringList b = string_list(beta)
+        cdef int kind_a = -1 if alpha_kind is None else KINDS.index(alpha_kind)
+        cdef int kind_b = -1 if beta_kind is None else KINDS.index(beta_kind)
+        with nogil:
+            self.index.reset(new CppBitmapIndex(a, b, num_orbitals, kind_a, kind_b))
+
+    def add_dets(self, const uint64_t[::1] dets):
+        """Add packed uint64 determinants (alpha id in upper 32 bits, beta id in lower 32)."""
+        cdef int64_t count = dets.shape[0]
+        if count:
+            with nogil:
+                self.index.get().add_dets(&dets[0], count)
+
+    def finish(self):
+        """Compute prefix-sum row offsets for all added determinants and verify count."""
+        with nogil:
+            self.index.get().finish()
+
+    @property
+    def num_rows(self):
+        """The number of determinants."""
+        return self.index.get().num_rows
+
+    @property
+    def keys_per_beta(self):
+        """The number of single-change keys of each beta string."""
+        return self.index.get().keys_per_beta
+
+    @property
+    def kinds(self):
+        """The kinds of the alpha and the beta keys."""
+        return (KINDS[self.index.get().kinds.alpha], KINDS[self.index.get().kinds.beta])
+
+    def bitmap_views(self):
+        """Return the bitmaps and the keys of the beta strings as NumPy views."""
+        cdef CppBitmapIndex* c = self.index.get()
+        return {
+            "alpha_start": owned_view(self, c.alpha_bitmap.word_start.data(), c.alpha_bitmap.word_start.size(), cnp.NPY_INT64),
+            "alpha_words": owned_view(self, c.alpha_words.data(), c.alpha_words.size(), cnp.NPY_UINT32),
+            "beta_start": owned_view(self, c.beta_bitmap.word_start.data(), c.beta_bitmap.word_start.size(), cnp.NPY_INT64),
+            "beta_words": owned_view(self, c.beta_words.data(), c.beta_words.size(), cnp.NPY_UINT64),
+            "beta_keys": owned_view(self, c.beta_keys.data(), c.beta_keys.size(), cnp.NPY_INT32),
+        }
+
+    def table_views(self, int cls):
+        """Return the key table of same-spin group class ``cls`` as NumPy views."""
+        if not 0 <= cls < 4:
+            raise IndexError(f"class {cls} has no key table")
+        cdef CppKeyTable* t = &self.index.get().tables[cls]
+        return {
+            "string_start": owned_view(self, t.string_start.data(), t.string_start.size(), cnp.NPY_INT32),
+            "strings": owned_view(self, t.strings.data(), t.strings.size(), cnp.NPY_INT32),
+            "orbitals": owned_view(self, t.orbitals.data(), t.orbitals.size(), cnp.NPY_UINT16),
+            "word_start": owned_view(self, t.word_start.data(), t.word_start.size(), cnp.NPY_UINT32),
+            "cell_start": owned_view(self, t.cell_start.data(), t.cell_start.size(), cnp.NPY_INT64),
+            "num_words": owned_view(self, t.num_words.data(), t.num_words.size(), cnp.NPY_INT64),
+            "num_dets": owned_view(self, t.num_dets.data(), t.num_dets.size(), cnp.NPY_INT64),
+        }
 
 
 cdef dict class_dict(CppClassStats& c):
@@ -905,6 +1074,20 @@ def block_reference(keys, int num_orbitals):
     return np.array([reference[k] for k in range(ROW_WORDS)], dtype=np.uint64)
 
 
+cdef dict rank_table_views(object owner, CppTables* t):
+    return {
+        "single_value": owned_view(owner, t.single_value.data(), t.single_value.size(), cnp.NPY_FLOAT64),
+        "single_delta": owned_view(owner, t.single_delta.data(), t.single_delta.size(), cnp.NPY_FLOAT64),
+        "single_reference": owned_view(owner, t.single_reference.data(), t.single_reference.size(), cnp.NPY_FLOAT64),
+        "double_value": owned_view(owner, t.double_value.data(), t.double_value.size(), cnp.NPY_FLOAT64),
+        "mixed_value": owned_view(owner, t.mixed_value.data(), t.mixed_value.size(), cnp.NPY_FLOAT64),
+        "reference": tuple(int(t.reference[k]) for k in range(ROW_WORDS)),
+        "num_pairs": t.num_pairs,
+        "num_quads": t.num_quads,
+        "num_orbitals": t.num_orbitals,
+    }
+
+
 cdef class RankOperator:
 
 
@@ -936,15 +1119,30 @@ cdef class RankOperator:
 
     def table_views(self):
 
-        cdef CppTables* t = &self.rank.get().tables
-        return {
-            "single_value": owned_view(self, t.single_value.data(), t.single_value.size(), cnp.NPY_FLOAT64),
-            "single_delta": owned_view(self, t.single_delta.data(), t.single_delta.size(), cnp.NPY_FLOAT64),
-            "single_reference": owned_view(self, t.single_reference.data(), t.single_reference.size(), cnp.NPY_FLOAT64),
-            "double_value": owned_view(self, t.double_value.data(), t.double_value.size(), cnp.NPY_FLOAT64),
-            "mixed_value": owned_view(self, t.mixed_value.data(), t.mixed_value.size(), cnp.NPY_FLOAT64),
-            "reference": tuple(int(t.reference[k]) for k in range(ROW_WORDS)),
-            "num_pairs": t.num_pairs,
-            "num_quads": t.num_quads,
-            "num_orbitals": t.num_orbitals,
-        }
+        return rank_table_views(self, &self.rank.get().tables)
+
+
+cdef class OperatorValues:
+    """Coefficient tables and diagonal elements for keys in arbitrary order.
+
+    ``reference`` is a ``(alpha, beta)`` determinant (``2W`` uint64 words) setting electron
+    counts and the table reference state.
+    """
+
+    cdef unique_ptr[CppValues] values
+
+    def __cinit__(self, QubitOperator operator, keys, reference):
+        cdef cnp.ndarray rows = key_array(keys)
+        cdef cnp.ndarray ref = np.ascontiguousarray(reference, dtype=np.uint64).reshape(ROW_WORDS)
+        cdef const uint64_t* data = <const uint64_t*>cnp.PyArray_DATA(rows)
+        cdef const uint64_t* ref_data = <const uint64_t*>cnp.PyArray_DATA(ref)
+        cdef int64_t num_rows = rows.shape[0]
+        with nogil:
+            self.values.reset(new CppValues(operator.oper, data, num_rows, ref_data))
+
+    def diagonal_view(self):
+        cdef vector[double]* values = &self.values.get().diagonal
+        return owned_view(self, values.data(), values.size(), cnp.NPY_FLOAT64)
+
+    def table_views(self):
+        return rank_table_views(self, &self.values.get().tables)

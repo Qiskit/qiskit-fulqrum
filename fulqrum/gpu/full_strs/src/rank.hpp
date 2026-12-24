@@ -64,4 +64,29 @@ public:
     }
 };
 
+/** Coefficient tables and diagonal elements for keys in arbitrary order. */
+template <std::size_t W, typename T>
+class OperatorValues
+{
+public:
+    CoefficientTables<W, T> tables;
+    std::vector<T> diagonal;
+
+    /** `reference` is a (alpha, beta) determinant of 2*W words setting electron counts and table reference. */
+    OperatorValues(const QubitOperator& op,
+                   const Word* keys,
+                   const std::int64_t num_rows,
+                   const Word* reference)
+    {
+        orbitals_for_width(op.width, kWordBits * static_cast<int>(W));
+        const OperatorTerms<W> terms = split_operator<W>(op, std::is_same_v<T, double>);
+        TableSpec<W> spec;
+        spec.num_alpha = sector_popcount<W>(reference);
+        spec.num_beta = sector_popcount<W>(reference + W);
+        std::copy_n(reference, 2 * W, spec.reference.data());
+        tables = build_coefficients<W, T>(terms, spec);
+        diagonal = diagonal_values<W, T>(terms, keys, num_rows);
+    }
+};
+
 } // namespace fq::full_strs
