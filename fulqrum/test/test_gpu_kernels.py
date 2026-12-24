@@ -11,6 +11,8 @@
 # that they have been altered from the originals.
 
 
+"""Direct CUDA kernel verification tests against NumPy reference implementations."""
+
 import numpy as np
 import pytest
 
@@ -38,6 +40,7 @@ def diagonal_reference(diag, x, alpha_slot, beta_slot, a_range, b_range, n_compa
 @pytest.mark.parametrize("form", ["stored", "recomputed"])
 @pytest.mark.parametrize("a_range,b_range", [((0, 37), (0, 29)), ((5, 33), (3, 17))])
 def test_diagonal_kernel_matches_the_reference(form, a_range, b_range):
+    """Diagonal kernel matches the reference for stored and recomputed forms and sub-ranges."""
     rng = np.random.default_rng(3)
     n_a, n_b, orbitals = 37, 29, 9
     a0, b0 = 4, 2
@@ -50,6 +53,7 @@ def test_diagonal_kernel_matches_the_reference(form, a_range, b_range):
     beta_slot[7] = -1
     x = rng.standard_normal(n_a * n_b)
     out0 = rng.standard_normal((b_range[1] - b_range[0]) * (a_range[1] - a_range[0]))
+
     if form == "stored":
         diag = rng.standard_normal((n_b, n_a))
         tables = dict(local=cupy.asarray(diag), alpha=None, beta=None, mb=None)
@@ -67,6 +71,7 @@ def test_diagonal_kernel_matches_the_reference(form, a_range, b_range):
             beta=cupy.asarray(d_beta),
             mb=cupy.asarray(mb),
         )
+
     device = dict(
         x=cupy.asarray(x),
         out=cupy.asarray(out0),
@@ -89,6 +94,7 @@ def test_diagonal_kernel_matches_the_reference(form, a_range, b_range):
         b_range[1],
         n_a,
     )
+
     kernel_launch.launch_diagonal(
         geometry,
         address(device["x"]),
@@ -104,6 +110,7 @@ def test_diagonal_kernel_matches_the_reference(form, a_range, b_range):
         0,
     )
     cupy.cuda.Device().synchronize()
+
     expected = out0 + diagonal_reference(
         diag, x, alpha_slot, beta_slot, a_range, b_range, n_a
     )
@@ -113,6 +120,7 @@ def test_diagonal_kernel_matches_the_reference(form, a_range, b_range):
 
 
 def test_an_empty_range_launches_nothing():
+    """An empty output range short-circuits without dereferencing null device pointers."""
     geometry = (0, 4, 0, 4, 0, 4, 0, 4, 2, 2, 0, 4, 4)
     kernel_launch.launch_diagonal(geometry, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0)
 
@@ -129,6 +137,7 @@ def random_alpha_singles(rng, n_a, n_b, n_src, orbitals):
 @pytest.mark.parametrize("rows_per_thread", [1, 2, 4, 8])
 @pytest.mark.parametrize("b_range", [(0, 23), (4, 19)])
 def test_alpha_singles_pair_kernel_matches_the_reference(rows_per_thread, b_range):
+    """SELL alpha-singles pair kernel matches the reference across thread factors and beta ranges."""
     from fulqrum.gpu.distributed.tables import _sell_layout
     from fulqrum.gpu.distributed.tile_tables import cross_words
 
@@ -187,6 +196,7 @@ def test_alpha_singles_pair_kernel_matches_the_reference(rows_per_thread, b_rang
 
 @pytest.mark.parametrize("rows_per_thread", [1, 4])
 def test_alpha_singles_delta_kernel_matches_the_reference(rows_per_thread):
+    """Alpha-singles delta-table kernel matches the reference including masked alpha slots."""
     rng = np.random.default_rng(10 + rows_per_thread)
     n_a, n_b, n_src, orbitals, b0 = 45, 17, 30, 7, 3
     offsets, columns, _, _ = random_alpha_singles(rng, n_a, n_b, n_src, orbitals)
@@ -241,6 +251,7 @@ def test_alpha_singles_delta_kernel_matches_the_reference(rows_per_thread):
 @pytest.mark.parametrize("alphas_per_thread", [1, 2, 4, 8])
 @pytest.mark.parametrize("a_range", [(0, 300), (40, 290)])
 def test_beta_singles_pair_kernel_matches_the_reference(alphas_per_thread, a_range):
+    """Beta-singles pair kernel matches the reference across thread factors and alpha sub-ranges."""
     from fulqrum.gpu.distributed.tile_tables import SIGNED_PAIR_NEGATIVE
 
     rng = np.random.default_rng(20 + alphas_per_thread)
@@ -304,6 +315,7 @@ def test_beta_singles_pair_kernel_matches_the_reference(alphas_per_thread, a_ran
 def test_beta_singles_pair_hoist_kernel_equals_the_screen_first_kernel(
     alphas_per_thread, a_range, block_group
 ):
+    """Hoisted beta-singles pair variant is bit-identical to the screen-first variant."""
     from fulqrum.gpu.distributed.tile_tables import SIGNED_PAIR_NEGATIVE
 
     rng = np.random.default_rng(40 + alphas_per_thread)
@@ -358,6 +370,7 @@ def test_beta_singles_pair_hoist_kernel_equals_the_screen_first_kernel(
 
 @pytest.mark.parametrize("alphas_per_thread", [1, 4])
 def test_beta_singles_delta_kernel_matches_the_reference(alphas_per_thread):
+    """Beta-singles delta-table kernel matches the reference with offset alpha strings."""
     rng = np.random.default_rng(30 + alphas_per_thread)
     n_a, n_b, n_src, orbitals, a0 = 280, 7, 11, 9, 5
     offsets, columns, _, _ = random_alpha_singles(rng, n_b, n_a, n_src, orbitals)
@@ -417,6 +430,7 @@ def test_beta_singles_delta_kernel_matches_the_reference(alphas_per_thread):
 def test_alpha_doubles_kernel_matches_the_reference(
     rows_per_thread, min_blocks, identity_slot
 ):
+    """SELL alpha-doubles kernel matches the reference for permuted and identity alpha slots."""
     from fulqrum.gpu.distributed.tables import _sell_layout
 
     rng = np.random.default_rng(40 + rows_per_thread + min_blocks)
@@ -476,6 +490,7 @@ def test_alpha_doubles_kernel_matches_the_reference(
 
 @pytest.mark.parametrize("alphas_per_thread", [1, 2, 4, 8])
 def test_beta_doubles_kernel_matches_the_reference(alphas_per_thread):
+    """CSR beta-doubles kernel matches the reference including element screening and masked slots."""
     rng = np.random.default_rng(50 + alphas_per_thread)
     n_a, n_b, n_src = 290, 8, 12
     offsets, columns, _, _ = random_alpha_singles(rng, n_b, n_a, n_src, 4)
@@ -638,11 +653,14 @@ def run_double_class_case(case, min_size, a_range, beta_slot):
 @pytest.mark.parametrize("min_size", [1, 6, 16])
 @pytest.mark.parametrize("a_range", [(0, 150), (7, 133)])
 def test_beta_doubles_class_kernel_matches_the_csr_kernel(min_size, a_range):
+    """Tiled double-class beta kernel plus residual matches the CSR beta-doubles kernel."""
     rng = np.random.default_rng(60 + min_size)
     case = double_class_case(rng)
     beta_slot = rng.permutation(case["n_src"]).astype(np.int32)
     beta_slot[11] = -1
+
     got, want, stats = run_double_class_case(case, min_size, a_range, beta_slot)
+
     assert stats["classes"] > 0 and stats["class_edges"] > 0
     assert (stats["residual_edges"] == 0) == (min_size == 1)
     np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13 * np.abs(want).max())
@@ -650,9 +668,12 @@ def test_beta_doubles_class_kernel_matches_the_csr_kernel(min_size, a_range):
 
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_beta_doubles_class_kernel_keeps_a_hidden_nan_out_of_the_output(nan):
+    """Screened-out NaN source rows do not leak into output while unscreened NaNs propagate."""
     case = double_class_case(np.random.default_rng(61), nan=nan)
     beta_slot = np.arange(case["n_src"], dtype=np.int32)
+
     got, want, _ = run_double_class_case(case, 1, (0, 150), beta_slot)
+
     np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
     assert np.isnan(want).any() == (nan == "visible")
     finite = ~np.isnan(want)
@@ -662,16 +683,20 @@ def test_beta_doubles_class_kernel_keeps_a_hidden_nan_out_of_the_output(nan):
 
 
 def test_beta_doubles_class_kernel_ignores_a_nan_outside_the_output_alphas():
+    """NaNs outside the active alpha sub-range do not taint the output."""
     case = double_class_case(np.random.default_rng(63))
     case["x"].reshape(case["n_src"], case["stride"])[:, 140] = np.nan
     beta_slot = np.arange(case["n_src"], dtype=np.int32)
+
     got, want, _ = run_double_class_case(case, 1, (7, 133), beta_slot)
+
     assert np.isfinite(want).all()
     np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13 * np.abs(want).max())
 
 
 @pytest.mark.parametrize("min_size", [1, 8, 40])
 def test_double_class_tables_built_on_the_device_equal_the_host_tables(min_size):
+    """Device-built double-class tables match host-built tables including empty/duplicate rows."""
     from fulqrum.gpu.distributed.doubles_classes import double_class_tables
 
     case = double_class_case(np.random.default_rng(64))
@@ -722,7 +747,49 @@ def test_double_class_tables_built_on_the_device_equal_the_host_tables(min_size)
         )
 
 
+@pytest.mark.parametrize("words", [1, 2])
+@pytest.mark.parametrize("case", ["empty", "screened", "sparse", "multi_tile"])
+def test_native_class_payload_matches_numpy(words, case):
+    """Native build_double_classes matches NumPy for 1- and 2-word keys across edge cases."""
+    from fulqrum.gpu.distributed.doubles_classes import (
+        ELEMENT_SCREEN,
+        double_class_tables,
+    )
+
+    rng = np.random.default_rng(681)
+    rows, cols = 141, 83
+    bra = rng.integers(0, 16, size=(rows, words), dtype=np.uint64)
+    src = rng.integers(0, 16, size=(cols, words), dtype=np.uint64)
+    counts = rng.integers(0, 80, size=rows)
+    if case == "multi_tile":
+        bra.fill(np.iinfo(np.uint64).max)
+        counts.fill(cols)
+    if case == "empty":
+        counts.fill(0)
+    offsets = np.r_[0, np.cumsum(counts)].astype(np.int64)
+    columns = rng.integers(0, cols, int(offsets[-1]), dtype=np.int32)
+    values = rng.integers(-3, 4, size=len(columns)).astype(np.float64)
+    if case == "screened":
+        values.fill(ELEMENT_SCREEN)
+    if len(values):
+        values[:4] = [np.nan, np.inf, -np.inf, -ELEMENT_SCREEN]
+    if words == 1:
+        bra, src = bra.ravel(), src.ravel()
+    inputs = offsets, columns, values, bra, src
+    expected = double_class_tables(*inputs, 4)
+    with cupy.cuda.Stream(non_blocking=True):
+        device = tuple(cupy.asarray(array) for array in inputs)
+        actual = kernel_launch.build_double_classes(*device, 4, ELEMENT_SCREEN, False)
+        assert actual.stats == expected.stats
+        for name, want in vars(expected).items():
+            if name != "stats":
+                got = getattr(actual, name).get()
+                assert got.dtype == want.dtype
+                np.testing.assert_array_equal(got, want, err_msg=name)
+
+
 def test_double_class_tables_without_residual_edges_build_on_the_device():
+    """Device double-class builder handles the zero-residual-edges case cleanly."""
     from fulqrum.gpu.distributed.doubles_classes import double_class_tables
 
     case = double_class_case(np.random.default_rng(64))
@@ -746,6 +813,7 @@ def test_double_class_tables_without_residual_edges_build_on_the_device():
 @pytest.mark.parametrize("nan", [None, "hidden", "visible"])
 @pytest.mark.parametrize("leftover", ["sell", "xt"])
 def test_alpha_doubles_class_launch_matches_the_sell_kernel(slab, nan, leftover):
+    """Alpha-doubles class kernel matches SELL across slab sizes, leftover modes, and NaNs."""
     from itertools import combinations
 
     from fulqrum.gpu.distributed.doubles_classes import (
@@ -867,6 +935,7 @@ def test_alpha_doubles_class_launch_matches_the_sell_kernel(slab, nan, leftover)
 
 @pytest.mark.parametrize("xp_name", ["numpy", "cupy"])
 def test_sell_from_csr_matches_the_sell_layout_of_the_tables(xp_name):
+    """sell_from_csr produces the exact SELL offsets, lengths, values, and zero padding."""
     from fulqrum.gpu.distributed.doubles_classes import sell_from_csr
     from fulqrum.gpu.distributed.tables import _sell_layout
 
@@ -893,6 +962,7 @@ def test_sell_from_csr_matches_the_sell_layout_of_the_tables(xp_name):
 
 
 def test_alpha_doubles_class_launch_rejects_a_leftover_without_a_slab_identity():
+    """Passing residual pointers without a slab identity array fails with cudaErrorInvalidValue."""
     geometry = (0, 64, 0, 8, 0, 64, 0, 8, 0, 64, 0, 8, 64)
     with pytest.raises(RuntimeError, match="cudaErrorInvalidValue"):
         kernel_launch.launch_alpha_doubles_class(
@@ -901,6 +971,7 @@ def test_alpha_doubles_class_launch_rejects_a_leftover_without_a_slab_identity()
 
 
 def test_alpha_doubles_class_launch_rejects_a_partial_output_range():
+    """Alpha-doubles class launch rejects a sub-range that does not cover all output alphas."""
     geometry = (0, 64, 0, 8, 0, 64, 0, 8, 4, 60, 0, 8, 64)
     with pytest.raises(RuntimeError, match="cudaErrorInvalidValue"):
         kernel_launch.launch_alpha_doubles_class(
@@ -909,6 +980,7 @@ def test_alpha_doubles_class_launch_rejects_a_partial_output_range():
 
 
 def test_double_class_tables_keep_every_applied_edge_once():
+    """Every screened-in edge appears exactly once in either class blocks or residual CSR."""
     from fulqrum.gpu.distributed.doubles_classes import (
         CHUNK,
         CHUNK_DOUBLES,
@@ -960,6 +1032,7 @@ def test_double_class_tables_keep_every_applied_edge_once():
 
 @pytest.mark.parametrize("a_start", [5, 32])
 def test_sell_alpha_kernels_read_the_absolute_bra_row(a_start):
+    """SELL alpha kernels index the absolute bra row when a_start is non-zero."""
     from fulqrum.gpu.distributed.tables import _sell_layout
     from fulqrum.gpu.distributed.tile_tables import cross_words
 
@@ -1053,6 +1126,7 @@ def gpu_pair(low, high, orbitals):
 @pytest.mark.parametrize("a_range", [(0, 70), (5, 70), (32, 61)])
 @pytest.mark.parametrize("b_range", [(0, 19), (3, 17)])
 def test_cross_sell_kernel_matches_the_reference(a_range, b_range):
+    """Cross-term SELL kernel matches the reference across alpha/beta sub-ranges."""
     from fulqrum.gpu.distributed.tables import _sell_layout
     from fulqrum.gpu.distributed.tile_tables import cross_words
 
@@ -1148,6 +1222,7 @@ def test_cross_sell_kernel_matches_the_reference(a_range, b_range):
 
 
 def test_cross_direct_kernel_matches_the_reference():
+    """Direct cross-term kernel matches the reference with permuted beta tasks."""
     from fulqrum.gpu.distributed.tables import _sell_layout
     from fulqrum.gpu.distributed.tile_tables import cross_words
 
@@ -1329,17 +1404,17 @@ def clique_case(rng, transposed, tile_rows, nan=None, distinct=False):
         for parent in range(len(parent_ptr) - 1):
             group = member_ids[parent_ptr[parent] : parent_ptr[parent + 1]]
             for k in group:
-                for l in group:
-                    if k == l:
+                for m in group:
+                    if k == m:
                         continue
-                    pair, sign = edges[(int(k), int(l))]
+                    pair, sign = edges[(int(k), int(m))]
                     coefficient = g[pairs[word], pair]
                     if coefficient == 0.0:
                         continue
                     source = (
-                        x[l * stride + columns[word]]
+                        x[m * stride + columns[word]]
                         if transposed
-                        else x[columns[word] * stride + l]
+                        else x[columns[word] * stride + m]
                     )
                     term = coefficient * sign * signs[word] * source
                     if transposed:
@@ -1475,9 +1550,11 @@ def run_clique_case(
 def test_cross_clique_kernel_matches_the_cross_edge_formula(
     transposed, edges_per_batch, tile_rows, mma
 ):
+    """Cross-clique kernel matches the exact edge formula for scalar and MMA paths."""
     case = clique_case(np.random.default_rng(91), transposed, tile_rows)
     assert (case["expected"] != case["out0"]).sum() > case["out0"].size // 4
     scale = np.abs(case["expected"]).max()
+
     for _ in range(2):
         out = run_clique_case(case, transposed, tile_rows, edges_per_batch, mma)
         np.testing.assert_allclose(
@@ -1489,9 +1566,11 @@ def test_cross_clique_kernel_matches_the_cross_edge_formula(
 @pytest.mark.parametrize("transposed", [False, True])
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_cross_clique_kernel_keeps_a_hidden_nan_out_of_the_output(transposed, nan, mma):
+    """Zero-coefficient cross-clique edges block NaN propagation while nonzero edges preserve it."""
     case = clique_case(np.random.default_rng(92), transposed, 8, nan=nan)
     out = run_clique_case(case, transposed, 8, 4, mma)
     expected = case["expected"]
+
     np.testing.assert_array_equal(np.isnan(out), np.isnan(expected))
     assert np.isnan(expected).any() == (nan == "visible")
     finite = ~np.isnan(expected)
@@ -1509,13 +1588,16 @@ def test_cross_clique_kernel_keeps_a_hidden_nan_out_of_the_output(transposed, na
 def test_cross_clique_mma_kernel_with_distinct_rows_matches_the_cross_edge_formula(
     transposed, edges_per_batch, tile_rows
 ):
+    """Distinct-rows MMA cross-clique kernel matches the exact cross-edge formula."""
     case = clique_case(np.random.default_rng(93), transposed, tile_rows, distinct=True)
     assert case["groups"]["distinct_rows"]
     assert (case["expected"] != case["out0"]).sum() > case["out0"].size // 8
     scale = np.abs(case["expected"]).max()
+
     out = run_clique_case(
         case, transposed, tile_rows, edges_per_batch, mma=True, distinct_rows=True
     )
+
     np.testing.assert_allclose(out, case["expected"], rtol=1e-13, atol=1e-13 * scale)
 
 
@@ -1524,9 +1606,11 @@ def test_cross_clique_mma_kernel_with_distinct_rows_matches_the_cross_edge_formu
 def test_cross_clique_panel_kernel_matches_the_cross_edge_formula(
     edges_per_batch, tile_rows
 ):
+    """Panel-packed cross-clique MMA kernel matches the exact cross-edge formula."""
     case = clique_case(np.random.default_rng(94), False, tile_rows, distinct=True)
     assert case["groups"]["distinct_rows"]
     scale = np.abs(case["expected"]).max()
+
     for _ in range(2):
         out = run_clique_case(
             case,
@@ -1544,6 +1628,7 @@ def test_cross_clique_panel_kernel_matches_the_cross_edge_formula(
 
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_cross_clique_panel_kernel_falls_back_on_a_non_finite_source(nan):
+    """Panel cross-clique kernel falls back safely when the source contains NaN."""
     case = clique_case(np.random.default_rng(95), False, 8, nan=nan, distinct=True)
     out = run_clique_case(
         case,
@@ -1555,6 +1640,7 @@ def test_cross_clique_panel_kernel_falls_back_on_a_non_finite_source(nan):
         panel=case["groups"]["distinct_rows"],
     )
     expected = case["expected"]
+
     np.testing.assert_array_equal(np.isnan(out), np.isnan(expected))
     assert np.isnan(expected).any() == (nan == "visible")
     finite = ~np.isnan(expected)
@@ -1683,9 +1769,11 @@ def run_lbg_case(case, tile_rows, per_launch=None):
 @pytest.mark.parametrize("per_launch", [None, 1, 2])
 @pytest.mark.parametrize("tile_rows", [4, 8, 64])
 def test_cross_lbg_matches_the_cross_edge_formula(tile_rows, per_launch):
+    """LBG cross-clique kernel matches the exact cross-edge formula across chunk sizes."""
     case = clique_case(np.random.default_rng(97), False, tile_rows, distinct=True)
     assert case["groups"]["distinct_rows"]
     scale = np.abs(case["expected"]).max()
+
     for _ in range(2):
         out, flag = run_lbg_case(case, tile_rows, per_launch)
         assert flag == 0
@@ -1696,10 +1784,13 @@ def test_cross_lbg_matches_the_cross_edge_formula(tile_rows, per_launch):
 
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_cross_lbg_falls_back_to_rc_on_a_non_finite_source(nan):
+    """LBG detects non-finite source entries, sets the gate flag, and falls back to RC."""
     case = clique_case(np.random.default_rng(98), False, 8, nan=nan, distinct=True)
     if not case["groups"]["distinct_rows"]:
         pytest.skip("case without distinct rows")
+
     out, flag = run_lbg_case(case, 8, 2)
+
     assert flag == 1
     expected = case["expected"]
     np.testing.assert_array_equal(np.isnan(out), np.isnan(expected))
@@ -1714,6 +1805,7 @@ def test_cross_lbg_falls_back_to_rc_on_a_non_finite_source(nan):
 
 
 def test_cross_clique_gated_launch_adds_only_when_the_flag_is_set():
+    """Gated cross-clique launch is a no-op when flag==0 and accumulates when flag==1."""
     case = clique_case(np.random.default_rng(99), False, 8, distinct=True)
     shared_limit = min(
         int(cupy.cuda.Device().attributes["MaxSharedMemoryPerBlockOptin"]), 227 * 1024
@@ -1892,13 +1984,15 @@ def run_small_clique_case(case, form, flag_value=None):
         keep = []
         for (m, mixed), (bf, bc, mem) in sorted(groups.items()):
             d = [cupy.asarray(bf), cupy.asarray(bc), cupy.asarray(mem)]
-            table = (
-                cupy.asarray(
-                    aabb_lbg.mixed_table(bf, bc, mem, m, gorb, case["orbitals"])
+            table = None
+            if mixed:
+                table = aabb_lbg._mixed_table_device(
+                    *d, m, device["coefficients"], case["orbitals"]
                 )
-                if mixed
-                else None
-            )
+                np.testing.assert_array_equal(
+                    table.get(),
+                    aabb_lbg.mixed_table(bf, bc, mem, m, gorb, case["orbitals"]),
+                )
             panel = cupy.zeros(len(bf) * case["n_src_rows"] * m * 32)
             keep += d + [table, panel]
             kernel_launch.launch_cross_rsl(
@@ -1943,6 +2037,7 @@ def run_small_clique_case(case, form, flag_value=None):
 
 
 def test_small_clique_case_is_complete_cliques_of_two_to_five():
+    """Synthetic small-clique fixture covers complete cliques of sizes 2 through 5."""
     from fulqrum.gpu.distributed import aabb_lbg
 
     case = small_clique_case(np.random.default_rng(101))
@@ -1958,10 +2053,13 @@ def test_small_clique_case_is_complete_cliques_of_two_to_five():
 
 
 def test_cross_rsl_matches_the_direct_form():
+    """RSL small-clique kernel matches the direct cross-term kernel on finite inputs."""
     case = small_clique_case(np.random.default_rng(102))
     reference, _ = run_small_clique_case(case, "direct")
     assert (reference != case["out0"]).sum() > case["out0"].size // 4
+
     out, flag = run_small_clique_case(case, "rsl")
+
     assert flag == 0
     np.testing.assert_allclose(
         out, reference, rtol=1e-13, atol=1e-13 * np.abs(reference).max()
@@ -1970,9 +2068,12 @@ def test_cross_rsl_matches_the_direct_form():
 
 @pytest.mark.parametrize("nan", ["hidden", "visible"])
 def test_cross_rsl_falls_back_to_the_direct_form_on_a_non_finite_source(nan):
+    """RSL sets the gate flag on non-finite sources and matches the direct fallback."""
     case = small_clique_case(np.random.default_rng(103), nan=nan)
     reference, _ = run_small_clique_case(case, "direct")
+
     out, flag = run_small_clique_case(case, "rsl")
+
     assert flag == 1
     assert np.isnan(reference).any() == (nan == "visible")
     np.testing.assert_array_equal(np.isnan(out), np.isnan(reference))
@@ -1986,10 +2087,13 @@ def test_cross_rsl_falls_back_to_the_direct_form_on_a_non_finite_source(nan):
 
 
 def test_cross_direct_gated_launch_adds_only_when_the_flag_is_set():
+    """Gated direct cross-term launch skips work when flag==0 and accumulates when flag==1."""
     case = small_clique_case(np.random.default_rng(104))
     reference, _ = run_small_clique_case(case, "direct")
+
     off, _ = run_small_clique_case(case, "gated", 0)
     on, _ = run_small_clique_case(case, "gated", 1)
+
     np.testing.assert_array_equal(off, case["out0"])
     np.testing.assert_allclose(
         on, reference, rtol=1e-13, atol=1e-13 * np.abs(reference).max()
@@ -1997,17 +2101,20 @@ def test_cross_direct_gated_launch_adds_only_when_the_flag_is_set():
 
 
 def test_cross_clique_panel_launch_rejects_a_transposed_source():
+    """Panel cross-clique kernel rejects transposed source layouts with RuntimeError."""
     case = clique_case(np.random.default_rng(96), True, 8, distinct=True)
     with pytest.raises(RuntimeError):
         run_clique_case(case, True, 8, 4, mma=True, distinct_rows=True, panel=True)
 
 
 def test_clique_edge_group_plan_reports_whether_group_rows_are_distinct():
+    """clique_edge_group_plan accurately detects duplicate rows within a tile group."""
     from fulqrum.gpu.distributed.aabb_parents import clique_edge_group_plan
     from fulqrum.gpu.distributed.tile_tables import cross_words
 
     columns = np.array([0, 1, 2, 3])
     signs = np.array([1, -1, 1, 1])
+
     # pair 0 rows 0 and 1, pair 1 rows 0 and 1: every group has distinct rows
     plan = clique_edge_group_plan(
         cross_words(columns, np.array([0, 0, 1, 1]), signs),
@@ -2016,6 +2123,7 @@ def test_clique_edge_group_plan_reports_whether_group_rows_are_distinct():
         2,
     )
     assert plan["distinct_rows"]
+
     # pair 0 twice on row 1
     plan = clique_edge_group_plan(
         cross_words(columns, np.array([0, 0, 0, 1]), signs),
@@ -2024,6 +2132,7 @@ def test_clique_edge_group_plan_reports_whether_group_rows_are_distinct():
         2,
     )
     assert not plan["distinct_rows"]
+
     # the same row in two different row tiles is a different group
     plan = clique_edge_group_plan(
         cross_words(columns[:2], np.array([0, 0]), signs[:2]), np.array([0, 2]), 4, 2
@@ -2037,6 +2146,7 @@ def test_clique_edge_group_plan_reports_whether_group_rows_are_distinct():
 @pytest.mark.cuda_error_path
 @pytest.mark.parametrize("arm", ["alpha_singles_pair", "cross_sell"])
 def test_launch_errors_name_the_cuda_error_and_empty_tiles_launch_nothing(arm):
+    """Invalid launches report the CUDA error name/code while empty tiles are a safe no-op."""
 
     def launch(a_stop):
         geometry = (0, 4, 0, 4, 0, 4, 0, 4, 0, a_stop, 0, 4, 4, 2048)
@@ -2053,12 +2163,14 @@ def test_launch_errors_name_the_cuda_error_and_empty_tiles_launch_nothing(arm):
         RuntimeError, match=r"kernel launch failed: cudaError\w+ \(\d+\)$"
     ):
         launch(4)
+
     launch(0)
     cupy.cuda.Device().synchronize()
 
 
 @pytest.mark.parametrize("arm", ["alpha_singles_delta", "alpha_doubles"])
 def test_edge_offsets_beyond_int32_address_the_tables(arm):
+    """64-bit edge offsets beyond 2**32 address edge tables without int32 overflow."""
     from fulqrum.gpu.distributed.tables import _sell_layout
 
     rng = np.random.default_rng(91)
