@@ -109,7 +109,7 @@ index f15e140..050460c 100644
 +      long long ldW, double theta, double eps) __attribute__((weak));
 +extern void fq_primme_spec_cancel(void) __attribute__((weak));
 +extern int fq_primme_spec_pass(long long m, int nV, const double *V,
-+      long long ldV, const double *W, long long ldW, const double *h,
++      long long ldV, double *W, long long ldW, const double *h,
 +      double theta, double eps) __attribute__((weak));
 +extern int fq_primme_spec_state(double **t, double **y) __attribute__((weak));
 +extern void fq_primme_spec_finished(int kept, int fast) __attribute__((weak));
@@ -433,9 +433,9 @@ index f15e140..050460c 100644
 +                  }
 +               }
 +            }
-+            /* The pending column of W, (Y - W*c)/rho: the pass folded it in */
-+            /* its coefficients; write it now, while the GPU works (the      */
-+            /* matvec thread keeps Y until then).                            */
++            /* Flush a pending column if the speculative pass did not run,   */
++            /* then let the matvec thread reuse Y.                           */
++
 +            if (fq_spec) {
 +               double fq_t0 = primme_wTimer();
 +               CHKERR(fq_primme_spec_flush(W, ldW, primme->nLocal));

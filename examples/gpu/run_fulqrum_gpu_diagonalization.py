@@ -33,16 +33,21 @@ from fulqrum.gpu import DistributedMPIGPUHamiltonian, distributed_primme_eigsh
 
 
 def read_strings(path):
+    """Read non-empty determinant bitstrings from ``path``, one per line."""
     with open(path) as handle:
         strings = [line.strip() for line in handle if line.strip()]
+
     if not strings:
         raise ValueError(f"{path} has no determinant strings")
+
     return strings
 
 
 def parse_grid(text):
+    """Parse a ``PxQ`` process-grid specification, or return None when omitted."""
     if text is None:
         return None
+
     p_alpha, p_beta = (int(value) for value in text.lower().split("x"))
     return p_alpha, p_beta
 
@@ -105,6 +110,9 @@ def main():
 
     start = time.perf_counter()
     operator = fcidump_to_fq_fermionic_op(args.fcidump).extended_jw_transformation()
+
+    # Separate the constant energy shift before building the type-2 operator;
+    # it is added back to the converged eigenvalues below.
     operator, constant = operator.remove_constant_terms()
     operator.set_type(2)
     hsub = fq.SubspaceHamiltonian(operator, fq.Subspace([alpha, beta]))
@@ -118,13 +126,10 @@ def main():
     )
 
     # Start from the lowest diagonal element and precondition with the diagonal.
-    diagonal = np.asarray(hamiltonian.diag_local)
-    lowest = comm.allreduce(float(diagonal.min()), op=MPI.MIN)
-    start_vector = np.zeros(diagonal.size)
-    if diagonal.size and diagonal.min() == lowest:
-        start_vector[int(diagonal.argmin())] = 1.0
-
+    # Keep the preconditioner and start vector on the host or GPU to match gpu_eigsh.
     start = time.perf_counter()
+    diagonal, start_vector = hamiltonian.lowest_diagonal_start(host=not args.gpu_eigsh)
+
     energies, vectors, stats = distributed_primme_eigsh(
         hamiltonian,
         k=args.nroots,
@@ -141,21 +146,26 @@ def main():
     )
     seconds = time.perf_counter() - start
     energies = np.asarray(energies) + constant
+
     for index, energy in enumerate(energies):
         report(f"E[{index}] = {energy:.12f}")
+
     report(f"solve {seconds:.1f} s, {stats.get('numMatvecs')} matvecs")
 
     results = {"energies": energies}
+
     if args.rdm:
         ground = np.ascontiguousarray(np.asarray(vectors)[:, 0])
         start = time.perf_counter()
         rdms = hamiltonian.compute_rdms(ground, rank=args.rdm)
         report(f"rank-{args.rdm} RDM {time.perf_counter() - start:.1f} s")
+
         if args.rdm == 1:
             results["gamma_a"], results["gamma_b"] = rdms
         else:
             (results["gamma_a"], results["gamma_b"]), blocks = rdms
             results["G_aa"], results["G_ab"], results["G_bb"] = blocks
+
     if args.out and rank == 0:
         np.savez(args.out, **results)
         report(f"saved {args.out}")

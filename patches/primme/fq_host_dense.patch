@@ -2,7 +2,7 @@ diff --git a/src/eigs/auxiliary_eigs_normal.c b/src/eigs/auxiliary_eigs_normal.c
 index 96623e9..bed8438 100644
 --- a/src/eigs/auxiliary_eigs_normal.c
 +++ b/src/eigs/auxiliary_eigs_normal.c
-@@ -152,6 +152,19 @@ int Num_compute_residuals_Sprimme(PRIMME_INT m, int n, HEVAL *eval,
+@@ -152,6 +152,20 @@ int Num_compute_residuals_Sprimme(PRIMME_INT m, int n, HEVAL *eval,
   *
   ******************************************************************************/
  
@@ -17,12 +17,13 @@ index 96623e9..bed8438 100644
 +      double *, int, int, long long, double *, double *, int, int, double *,
 +      int, int, double *, int, int, double *, int, int, long long)
 +      __attribute__((weak));
++extern int fq_primme_spec_enabled(void) __attribute__((weak));
 +#endif
 +
  TEMPLATE_PLEASE
  int Num_update_VWXR_Sprimme(SCALAR *V, SCALAR *W, SCALAR *BV, PRIMME_INT mV,
        int nV, PRIMME_INT ldV, HSCALAR *h, int nh, int ldh, HEVAL *hVals,
-@@ -292,6 +305,24 @@ int Num_update_VWXR_Sprimme(SCALAR *V, SCALAR *W, SCALAR *BV, PRIMME_INT mV,
+@@ -292,6 +306,31 @@ int Num_update_VWXR_Sprimme(SCALAR *V, SCALAR *W, SCALAR *BV, PRIMME_INT mV,
     if (H) CHKERR(Num_zero_matrix_SHprimme(H0, nH, nH, ldH0, ctx));
     if (xnorms) for (i=nxb; i<nxe; i++) xnorms[i-nxb] = 0.0;
  
@@ -30,7 +31,14 @@ index 96623e9..bed8438 100644
 +      !defined(CHECK_TEMPLATE)
 +   /* Fulqrum: the host path does this update with the row-parallel CPU
 +    * kernel. If the kernel does not do the work, the loop below does it. */
-+   if (fq_primme_host_dense_update_f64 && BV == NULL && mV >= (1 << 20) &&
++   if (fq_primme_host_dense_update_f64 && BV == NULL &&
++         (mV >= (1 << 20) ||
++          (ctx.primme && ctx.primme->numEvals == 1 &&
++           ctx.primme->maxBasisSize == 4 &&
++           ctx.primme->maxBlockSize == 1 &&
++           !ctx.primme->massMatrixMatvec &&
++           mV >= (fq_primme_spec_enabled && !fq_primme_spec_enabled()
++                         ? (1 << 14) : 409600))) &&
 +         fq_primme_host_dense_update_f64((const double *)V, (const double *)W,
 +               (const double *)BV, (long long)mV, nV, (long long)ldV,
 +               (const double *)h, ldh, (const double *)hVals, (double *)X0,

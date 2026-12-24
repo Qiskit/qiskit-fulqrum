@@ -38,19 +38,24 @@ ROOT = Path(__file__).resolve().parent
 def build_parallelism():
     """Bound default build concurrency; accept a positive explicit override."""
     value = os.environ.get("FQ_BUILD_PARALLEL", "1")
+
     try:
         workers = int(value)
     except ValueError as exc:
         raise ValueError("FQ_BUILD_PARALLEL must be a positive integer") from exc
+
     if workers < 1:
         raise ValueError("FQ_BUILD_PARALLEL must be a positive integer")
+
     return workers
 
 
 def env_flag(name):
     value = os.environ.get(name, "0").strip().lower()
+
     if value not in ("0", "false", "no", "off", "", "1", "true", "yes", "on"):
         raise ValueError(f"{name} must be 0 or 1 (or false/true)")
+
     return value in ("1", "true", "yes", "on")
 
 
@@ -61,6 +66,7 @@ def gpu_enabled():
 def primme_mpi_enabled():
     """GPU includes distributed PRIMME; retain the legacy CPU-PRIMME opt-in."""
     enabled = gpu_enabled()
+
     if (
         enabled
         and "FQ_ENABLE_PRIMME_MPI" in os.environ
@@ -69,7 +75,9 @@ def primme_mpi_enabled():
         raise ValueError(
             "FQ_BUILD_GPU=1 includes MPI PRIMME; remove FQ_ENABLE_PRIMME_MPI=0"
         )
+
     distributed = enabled or env_flag("FQ_ENABLE_PRIMME_MPI")
+
     if (
         distributed
         and "FQ_PRIMME_BLASINT64" in os.environ
@@ -78,10 +86,12 @@ def primme_mpi_enabled():
         raise ValueError(
             "Distributed PRIMME requires ILP64; remove FQ_PRIMME_BLASINT64=0"
         )
+
     if enabled and env_flag("FQ_DISABLE_DIST_BUILD"):
         raise ValueError(
             "FQ_BUILD_GPU=1 includes distributed kernels; remove FQ_DISABLE_DIST_BUILD=1"
         )
+
     return distributed
 
 
@@ -89,6 +99,7 @@ def _detect_cuda_archs():
     """Return nvcc -gencode flags for every GPU found via nvidia-smi."""
     if shutil.which("nvidia-smi") is None:
         return None
+
     try:
         result = subprocess.run(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
@@ -96,15 +107,17 @@ def _detect_cuda_archs():
             text=True,
             timeout=10,
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return None
 
     if result.returncode != 0:
         return None
 
     caps = set()
+
     for line in result.stdout.splitlines():
         line = line.strip()
+
         if line:
             caps.add(line)
 
@@ -112,11 +125,13 @@ def _detect_cuda_archs():
         return None
 
     flags = []
+
     for cap in sorted(caps):
         sm = "sm_" + cap.replace(".", "")
         compute = "compute_" + cap.replace(".", "")
         flags += ["-gencode", f"arch={compute},code={sm}"]
 
+    # Emit PTX for the highest detected capability for forward compatibility.
     highest_compute = "compute_" + sorted(
         caps, key=lambda cap: tuple(map(int, cap.split(".")))
     )[-1].replace(".", "")
@@ -376,11 +391,14 @@ KERNEL_SOURCES = [
         "alpha_doubles.cu",
         "beta_doubles.cu",
         "beta_doubles_class.cu",
+        "double_class_build.cu",
+        "sparse_vec_matvec.cu",
         "cross_sell.cu",
         "cross_direct.cu",
         "cross_clique.cu",
         "cross_lbg.cu",
         "cache_build.cu",
+        "tile_connections.cu",
         "param_sizes.cu",
     )
 ]
@@ -506,8 +524,6 @@ def _detect_cuda_math_root(cuda_root):
 
 def _detect_cuda_link(cuda_root):
     """Locate cuBLAS/cuSPARSE/cudart for linking _primme_mpi."""
-    import glob  # noqa: PLC0415
-
     names = ("cusparse", "cublas", "cudart")
 
     explicit = os.environ.get("FQ_CUDA_LIBDIR")
@@ -865,6 +881,8 @@ def _resolve_primme_dir(build_temp, cuda_root, blas_path):
         f"[fulqrum] Building PRIMME {PRIMME_REVISION[:12]} + Fulqrum patches (ILP64) in {destination}",
         flush=True,
     )
+    # Write the completion marker only after make succeeds so interrupted
+    # builds are never reused from build_temp.
     subprocess.check_call(command, cwd=destination, env=env)
     marker.write_text(key + "\n")
     return destination
@@ -883,10 +901,15 @@ int main(void) {
     int status = dprimme(0, 0, 0, 0);
     status += zprimme(0, 0, 0, 0);
 """
+
     if gpu:
         source += "    status += cublas_dprimme(0, 0, 0, 0);\n"
         source += "    status += cublas_zprimme(0, 0, 0, 0);\n"
+
     source += "    return status;\n}\n"
+
+    # On macOS, weak hooks defined in the Cython extension must be marked
+    # dynamic-lookup (-Wl,-U) when linking this standalone archive probe.
     if sys.platform == "darwin":
         for patch in sorted((ROOT / "patches/primme").glob("*.patch")):
             added = "\n".join(
@@ -894,15 +917,19 @@ int main(void) {
                 for line in patch.read_text().splitlines()
                 if line.startswith("+")
             )
+
             for declaration in re.findall(r"extern\s+[^;]+?fq_\w+\s*\([^;]+;", added):
                 if "__attribute__((weak))" in declaration:
                     name = re.search(r"fq_\w+", declaration).group()
                     link_flags.append(f"-Wl,-U,_{name}")
+
     cuda_flags = []
+
     if gpu:
         dirs, libraries, extra = _detect_cuda_link(_detect_cuda_root())
         cuda_flags = [f"-L{directory}" for directory in dirs]
         cuda_flags += [f"-l{library}" for library in libraries] + extra
+
     with tempfile.TemporaryDirectory(
         prefix="link-check-", dir=archive.parent
     ) as temporary:
@@ -926,6 +953,7 @@ int main(void) {
             capture_output=True,
             text=True,
         )
+
         if result.returncode:
             raise RuntimeError("PRIMME solver link check failed:\n" + result.stderr)
 
@@ -982,6 +1010,22 @@ def prepare_native_build(command):
             extension.extra_link_args += [blas_path]
             extension.runtime_library_dirs = [str(Path(blas_path).parent)]
             if gpu:
+                larnv = directory / "larnv.o"
+                subprocess.check_call(
+                    [
+                        _nvcc(),
+                        *_nvcc_host_compiler_flags(),
+                        *_nvcc_arch_flags(),
+                        "-O3",
+                        "-std=c++17",
+                        "-Xcompiler=-fPIC",
+                        "-c",
+                        str(ROOT / "fulqrum/gpu/eigensolver/larnv.cu"),
+                        "-o",
+                        str(larnv),
+                    ]
+                )
+                extension.extra_objects.append(str(larnv))
                 extension.define_macros.append(("FQ_PRIMME_GPU", "1"))
                 extension.include_dirs.append(str(Path(cuda_root) / "include"))
                 math_root = _detect_cuda_math_root(cuda_root)
@@ -1143,6 +1187,7 @@ def _primme_mpi_extension(root, make_ext):
     # Declare sources now; dependency discovery and linkage are deferred to build_ext.
     sources = [
         f"{root}/gpu/eigensolver/host_gemv.cpp",
+        f"{root}/gpu/eigensolver/host_larnv.cpp",
         f"{root}/gpu/eigensolver/host_dense.cpp",
     ]
     if gpu_enabled():

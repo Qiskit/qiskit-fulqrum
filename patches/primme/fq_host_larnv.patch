@@ -1,0 +1,18 @@
+diff --git a/src/linalg/blaslapack.c b/src/linalg/blaslapack.c
+--- a/src/linalg/blaslapack.c
++++ b/src/linalg/blaslapack.c
+@@ -941,6 +941,14 @@ int Num_larnv_Sprimme(int idist, PRIMME_INT *iseed, PRIMME_INT length,
+    (void)ctx;
+ 
++#if defined(USE_HOST) && defined(USE_DOUBLE) && !defined(CHECK_TEMPLATE)
++   extern int fq_host_larnv(int64_t *, int64_t, double *) __attribute__((weak));
++   if (idist == 2 && fq_host_larnv &&
++         fq_host_larnv(iseed, length, (double *)x)) {
++      return 0;
++   }
++#endif
++
+ #ifdef USE_COMPLEX
+    /* Lapack's R core library doesn't have zlarnv. The functionality is */
+    /* replaced by calling the REAL version doubling the length.         */
+ 

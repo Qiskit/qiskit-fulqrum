@@ -22,38 +22,51 @@ from scipy.sparse.linalg import LinearOperator
 
 from ..core.spmv import FulqrumSpMV
 from ..exceptions import FulqrumError
-from .common.wide import max_electrons, popcount_w, sort_strings, width_error
+from .common.wide import popcount_w, width_error
 from .distributed.dist_matvec import _default_2d_process_grid
 from .distributed.local_comm import LocalComm, run_ranks
 
 logger = logging.getLogger(__name__)
 
 
-def _sector_electrons(subspace):
-
-    alpha, beta = subspace.alpha_strs, subspace.beta_strs
-    if alpha is None or beta is None:
-        return None
-    return max_electrons(alpha), max_electrons(beta)
-
-
-def _check_gpu_preconditions(hsub, classname: str) -> None:
-
+def _check_gpu_preconditions(hsub, classname: str) -> tuple:
+    """Validate operator type, half-string subspace layout, and sector widths."""
     if hsub.off_H.type != 2 or hsub.diag_H.type != 2:
         raise FulqrumError(
             f"{classname} requires operator type=2 "
             f"(got off_H.type={hsub.off_H.type}, diag_H.type={hsub.diag_H.type})."
         )
+
     subspace = hsub.spmv.subspace
+
     if not getattr(subspace, "half_strs_mode", 0):
         raise FulqrumError(
             f"{classname} requires a half-string Subspace. "
             "Construct it with: fq.Subspace([alpha_strs, beta_strs])."
         )
-    a_arr, b_arr = subspace._alpha_beta_words(2)
-    low_a = a_arr.size and int(popcount_w(a_arr).min()) < 2
-    low_b = b_arr.size and int(popcount_w(b_arr).min()) < 2
-    if low_a or low_b:
+
+    native = isinstance(hsub.spmv, FulqrumSpMV)
+
+    if native:
+        num_alpha = int(subspace.num_alpha_qubits)
+        widths = (num_alpha, int(hsub.spmv.width) - num_alpha)
+        error = width_error(widths, max_words=2)
+
+        if error:
+            raise FulqrumError(f"{classname} failed: {error}")
+
+    arrays = subspace._alpha_beta_words(2)
+    occupations = tuple(popcount_w(array) for array in arrays)
+
+    if native:
+        error = width_error(
+            widths, tuple(int(counts.max()) for counts in occupations), max_words=2
+        )
+
+        if error:
+            raise FulqrumError(f"{classname} failed: {error}")
+
+    if any(counts.size and int(counts.min()) < 2 for counts in occupations):
         warnings.warn(
             f"{classname}: subspace contains alpha or beta half-strings with Hamming weight < 2. "
             "GPU kernels require a fixed particle count in each spin sector and at least two "
@@ -63,11 +76,13 @@ def _check_gpu_preconditions(hsub, classname: str) -> None:
             stacklevel=3,
         )
 
+    return arrays
+
 
 class GPUHamiltonian(LinearOperator):
     """GPU-accelerated real type-2 Hamiltonian for tensor-product subspace (non-MPI).
 
-    It performs matrix-free ``matrix @ vector`` (matvec) product and can used
+    It performs matrix-free ``matrix @ vector`` (matvec) product and can be used
     with SciPy LinearOperator-compatible eigensolvers such as
     ``scipy.sparse.linalg.eigsh`` and ``primme.eigsh``.
     MPI is not required to use single or multiple GPUs on a single node via
@@ -98,38 +113,32 @@ class GPUHamiltonian(LinearOperator):
     """
 
     def __init__(self, hsub, gpu_ids=None, threads_per_block=256, verbose=False):
-
         if not hsub.spmv.is_real:
             raise NotImplementedError(
                 "GPUHamiltonian currently supports real-valued operators only."
             )
-        spmv = hsub.spmv
-        if isinstance(spmv, FulqrumSpMV):
-            num_alpha = int(spmv.subspace.num_alpha_qubits)
-            error = width_error(
-                (num_alpha, int(spmv.width) - num_alpha),
-                _sector_electrons(spmv.subspace),
-                max_words=2,
-            )
-            if error:
-                raise FulqrumError(f"GPUHamiltonian failed: {error}")
-        _check_gpu_preconditions(hsub, "GPUHamiltonian")
+
+        alpha, beta = _check_gpu_preconditions(hsub, "GPUHamiltonian")
+
         import cupy  # noqa: PLC0415
 
         from .distributed.dist_matvec_tile_resident import TileGPUResidentHamiltonian  # noqa: PLC0415
 
         if gpu_ids is None:
             gpu_ids = (int(cupy.cuda.runtime.getDevice()),)
+
         self._gpu_ids = tuple(int(gid) for gid in gpu_ids)
+
         if not self._gpu_ids:
             raise ValueError("GPUHamiltonian needs at least one GPU id")
-        alpha, beta = hsub.spmv.subspace._alpha_beta_words(2)
-        alpha = sort_strings(alpha)
-        beta = sort_strings(beta)
+
         self._n_a, self._n_b = int(alpha.shape[0]), int(beta.shape[0])
         super().__init__(
             shape=(self._n_a * self._n_b, self._n_a * self._n_b), dtype=np.float64
         )
+
+        # Divide host threads across in-process workers to avoid oversubscription
+        # during concurrent tile construction.
         ranks = len(self._gpu_ids)
         threads = int(os.environ.get("OMP_NUM_THREADS", os.cpu_count() or 1))
         build_threads = 0 if ranks == 1 else max(1, threads // ranks)
@@ -137,8 +146,8 @@ class GPUHamiltonian(LinearOperator):
         self._comms = LocalComm.create(ranks)
 
         def build(comm):
-
             gpu_id = self._gpu_ids[comm.Get_rank()]
+
             with cupy.cuda.Device(gpu_id):
                 return TileGPUResidentHamiltonian(
                     hsub,
@@ -154,6 +163,7 @@ class GPUHamiltonian(LinearOperator):
 
         self._ranks = run_ranks(self._comms, build)
         self._tiles = [(op._a0, op._a1, op._b0, op._b1) for op in self._ranks]
+
         if verbose:
             logger.debug(
                 "GPU wrapper constructed: devices=%s, ranks=%d, grid=%s, construction=%s",
@@ -181,22 +191,25 @@ class GPUHamiltonian(LinearOperator):
         return [op.last_timing for op in self._ranks]
 
     def _run_and_recover(self, function):
-
+        """Run ``function`` across workers, synchronizing and resetting caches on error."""
         import cupy  # noqa: PLC0415
 
         try:
             return run_ranks(self._comms, function)
         except BaseException:
+            # Drain in-flight device work and drop partial caches before re-raising.
             for gpu_id, op in zip(self._gpu_ids, self._ranks):
                 with cupy.cuda.Device(gpu_id):
                     try:
                         cupy.cuda.runtime.deviceSynchronize()
                     except Exception:  # noqa: BLE001
                         pass
+
                     try:
                         op.reset_cache()
                     except Exception:  # noqa: BLE001
                         pass
+
             raise
 
     def reset_cache(self) -> None:
@@ -224,33 +237,38 @@ class GPUHamiltonian(LinearOperator):
             and writes nothing if no worker has a matvec timing record.
         """
         lines = []
+
         for rank, (gpu_id, timing) in enumerate(zip(self._gpu_ids, self.last_timing)):
             if not timing:
                 continue
+
             lines.append(
                 f"Last matvec profile: rank={rank}, device={gpu_id}, wall={timing.get('wall', 0.0):.4f} s, "
                 f"compute={timing.get('compute', 0.0):.4f} s, exchange={timing.get('exchange', 0.0):.4f} s"
             )
+
         text = "\n".join(lines)
+
         if text:
             (sys.stdout if stream is None else stream).write(text + "\n")
+
         return text
 
     def _matvec(self, v):
-
         import cupy  # noqa: PLC0415
 
         full = np.asarray(v, dtype=np.float64).reshape(self._n_b, self._n_a)
         out = np.empty((self._n_b, self._n_a), dtype=np.float64)
 
         def product(comm):
-
             rank = comm.Get_rank()
             a0, a1, b0, b1 = self._tiles[rank]
+
             with cupy.cuda.Device(self._gpu_ids[rank]):
                 tile = self._ranks[rank]._matvec(
                     np.ascontiguousarray(full[b0:b1, a0:a1]).ravel()
                 )
+
             out[b0:b1, a0:a1] = np.asarray(tile).reshape(b1 - b0, a1 - a0)
 
         self._run_and_recover(product)
@@ -291,20 +309,23 @@ class GPUHamiltonian(LinearOperator):
 
         if rank not in (1, 2):
             raise ValueError(f"rank must be 1 or 2, got {rank!r}")
+
         values = (
             cupy.asnumpy(evec) if isinstance(evec, cupy.ndarray) else np.asarray(evec)
         )
         values = np.asarray(values, dtype=np.float64).reshape(-1)
+
         if values.size != self._n_a * self._n_b:
             raise ValueError(
                 f"evec has {values.size} values, the operator has {self._n_a * self._n_b} rows"
             )
+
         full = values.reshape(self._n_b, self._n_a)
 
         def rdms(comm):
-
             index = comm.Get_rank()
             a0, a1, b0, b1 = self._tiles[index]
+
             with cupy.cuda.Device(self._gpu_ids[index]):
                 return self._ranks[index].compute_rdms(
                     np.ascontiguousarray(full[b0:b1, a0:a1]).ravel(),

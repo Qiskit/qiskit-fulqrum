@@ -17,9 +17,11 @@ import warnings
 
 import numpy as np
 cimport numpy as np
+cimport openmp
 from libc.math cimport fabs, fmax
 from libc.stdint cimport int64_t
 
+from fulqrum.gpu.distributed.factored_diagonal import SingleEntryStart
 from fulqrum.gpu.distributed.rank_agreement import raise_on_every_rank
 
 
@@ -79,7 +81,12 @@ cdef extern from *:
     static void fq_primme_gpu_last_error_clear_(void) { }
     #endif
     """
-    int fq_cublas_dprimme_(double *evals, double *evecs, double *resNorms, primme_params *primme)
+    int fq_cublas_dprimme_(
+        double *evals,
+        double *evecs,
+        double *resNorms,
+        primme_params *primme,
+    )
     int fq_primme_gpu_available_()
     void *fq_primme_cublas_create_()
     int fq_primme_cublas_destroy_(void *h)
@@ -92,8 +99,13 @@ cdef extern from *:
     extern "C" void fq_primme_host_clamped_jacobi(const double *d, double shift,
                                                   const double *x, double *y, long long n);
     """
-    void fq_primme_host_clamped_jacobi(const double *d, double shift, const double *x,
-                                       double *y, long long n)
+    void fq_primme_host_clamped_jacobi(
+        const double *d,
+        double shift,
+        const double *x,
+        double *y,
+        long long n,
+    )
 
 
 cdef extern from *:
@@ -222,9 +234,17 @@ cdef extern from *:
     ctypedef int (*fq_matvec_input_done_fn)(primme_params *) noexcept
     ctypedef int (*fq_matvec_wait_fn)(primme_params *, int) noexcept
     void fq_primme_host_pinned_set_(int enabled)
-    void fq_primme_host_pinned_stats_(double *seconds, double *gib, int *registered, int *failed)
-    void fq_matvec_overlap_set_(fq_matvec_start_fn start, fq_matvec_input_done_fn input_done,
-                                fq_matvec_wait_fn wait)
+    void fq_primme_host_pinned_stats_(
+        double *seconds,
+        double *gib,
+        int *registered,
+        int *failed,
+    )
+    void fq_matvec_overlap_set_(
+        fq_matvec_start_fn start,
+        fq_matvec_input_done_fn input_done,
+        fq_matvec_wait_fn wait,
+    )
     ctypedef int (*fq_spec_start_fn)(double *, double *, primme_params *) noexcept
     ctypedef double (*fq_matvec_dot_fn)(primme_params *) noexcept
     void fq_spec_overlap_set_(fq_spec_start_fn start, fq_matvec_dot_fn dot)
@@ -235,15 +255,33 @@ cdef extern from *:
     long long fq_primme_spec_chunk_rows_() nogil
     int fq_primme_spec_wait_rows_(long long rows) nogil
     void fq_primme_spec_wait_output_free_() nogil
-    int fq_pooled_basis_reserve_(size_t bytes, int count, size_t device_budget,
-                                 char *why, size_t why_len) nogil
+    int fq_pooled_basis_reserve_(
+        size_t bytes,
+        int count,
+        size_t device_budget,
+        char *why,
+        size_t why_len,
+    ) nogil
     void fq_pooled_basis_release_()
-    int fq_pooled_basis_plan_(size_t bytes, int count, size_t device_budget, size_t *host_bytes,
-                              int *numa_node, long long *node_free, char *why, size_t why_len)
+    int fq_pooled_basis_plan_(
+        size_t bytes,
+        int count,
+        size_t device_budget,
+        size_t *host_bytes,
+        int *numa_node,
+        long long *node_free,
+        char *why,
+        size_t why_len,
+    )
     void fq_pooled_basis_counts_(int *reserved, int *taken)
     void fq_pooled_basis_layout_(int i, size_t *device, size_t *host)
-    int fq_pooled_host_place_(void *p, size_t bytes, int *numa_node,
-                              char *why, size_t why_len) nogil
+    int fq_pooled_host_place_(
+        void *p,
+        size_t bytes,
+        int *numa_node,
+        char *why,
+        size_t why_len,
+    ) nogil
 
 
 cdef enum:
@@ -305,12 +343,17 @@ _TARGETS = {
 
 
 def gpu_backend_available():
-
+    """Return True if this extension was built with the cuBLAS PRIMME backend."""
     return bool(fq_primme_gpu_available_())
 
 
-cdef class _Context:
+def openmp_max_threads():
+    """Return the current OpenMP max-threads limit."""
+    return openmp.omp_get_max_threads()
 
+
+cdef class _Context:
+    """Per-solve state passed through ``primme_params.matrix`` to C callbacks."""
 
     cdef public object H
     cdef public object comm
@@ -330,20 +373,16 @@ cdef class _Context:
     cdef public object accepted
     cdef public object reason
     cdef public int checks
-
     cdef public object gpu_matvec
-
     cdef public object gpu_precond
-
     cdef public bint host_precond
     cdef public size_t precond_diag_ptr
 
     def __init__(self, H, precond_diag, conv, double tol):
-
-
         self.H = H
         self.comm = H._comm
         from mpi4py import MPI
+
         self.MPI = MPI
         self.precond_diag = precond_diag
         self.overlap = None
@@ -363,34 +402,29 @@ cdef class _Context:
 
 
 cdef void _set_int(primme_params *pp, int label, int value) except *:
-
     cdef PRIMME_INT v = <PRIMME_INT>value
     if primme_set_member(pp, <primme_params_label>label, &v) != 0:
         raise RuntimeError(f"PRIMME rejected integer parameter label {label}")
 
 
 cdef void _set_int64(primme_params *pp, int label, PRIMME_INT value) except *:
-
     cdef PRIMME_INT v = value
     if primme_set_member(pp, <primme_params_label>label, &v) != 0:
         raise RuntimeError(f"PRIMME rejected integer parameter label {label}")
 
 
 cdef void _set_double(primme_params *pp, int label, double value) except *:
-
     cdef double v = value
     if primme_set_member(pp, <primme_params_label>label, &v) != 0:
         raise RuntimeError(f"PRIMME rejected double parameter label {label}")
 
 
 cdef void _set_pointer(primme_params *pp, int label, void *value) except *:
-
     if primme_set_member(pp, <primme_params_label>label, value) != 0:
         raise RuntimeError(f"PRIMME rejected pointer parameter label {label}")
 
 
 cdef int _constant(str name) except -2147483648:
-
     cdef bytes b = name.encode("ascii")
     cdef int value = -1
     if primme_constant_info(<const char *>b, &value) != 0 or value < 0:
@@ -399,20 +433,23 @@ cdef int _constant(str name) except -2147483648:
 
 
 cdef inline _Context _context(primme_params *primme):
-
     return <_Context>primme.matrix
 
 
-cdef object _as_local_block(double *ptr, PRIMME_INT ld, int block_size, Py_ssize_t n_local):
-
-
+cdef object _as_local_block(
+    double *ptr,
+    PRIMME_INT ld,
+    int block_size,
+    Py_ssize_t n_local,
+):
+    """Wrap a column-major PRIMME block buffer as an ``(n_local, block_size)`` view."""
     if n_local == 0 or block_size == 0:
         return np.empty((n_local, block_size), dtype=np.float64)
     return np.asarray(<double[:ld:1, :block_size]>ptr)[:n_local, :]
 
 
 cdef void _abort_if_distributed(_Context ctx, str what) noexcept with gil:
-
+    """Abort the MPI communicator on callback failure to avoid collective deadlocks."""
     if ctx.comm.Get_size() <= 1:
         return
     try:
@@ -421,7 +458,8 @@ cdef void _abort_if_distributed(_Context ctx, str what) noexcept with gil:
 
         sys.stderr.write(
             f"PRIMME {what} callback failed on rank {ctx.comm.Get_rank()}. "
-            "Aborting the MPI job to prevent other ranks from waiting indefinitely in collective operations.\n"
+            "Aborting the MPI job to prevent other ranks from waiting "
+            "indefinitely in collective operations.\n"
         )
         traceback.print_exc(file=sys.stderr)
         sys.stderr.flush()
@@ -430,11 +468,15 @@ cdef void _abort_if_distributed(_Context ctx, str what) noexcept with gil:
 
 
 cdef void c_matvec(
-    void *x, PRIMME_INT *ldx, void *y, PRIMME_INT *ldy, int *blockSize,
-    primme_params *primme, int *ierr
+    void *x,
+    PRIMME_INT *ldx,
+    void *y,
+    PRIMME_INT *ldy,
+    int *blockSize,
+    primme_params *primme,
+    int *ierr,
 ) noexcept with gil:
-
-
+    """Host-buffer PRIMME matvec callback dispatching to ``H._matvec`` per column."""
     cdef _Context ctx = _context(primme)
     cdef int j
     cdef object xin
@@ -454,15 +496,22 @@ cdef void c_matvec(
 
 
 cdef void c_matvec_gpu(
-    void *x, PRIMME_INT *ldx, void *y, PRIMME_INT *ldy, int *blockSize,
-    primme_params *primme, int *ierr
+    void *x,
+    PRIMME_INT *ldx,
+    void *y,
+    PRIMME_INT *ldy,
+    int *blockSize,
+    primme_params *primme,
+    int *ierr,
 ) noexcept with gil:
-
-
+    """Device/raw-pointer PRIMME matvec callback forwarding pointers to ``gpu_matvec``."""
     cdef _Context ctx = _context(primme)
     try:
         ctx.gpu_matvec(
-            <size_t>x, <long long>ldx[0], <size_t>y, <long long>ldy[0],
+            <size_t>x,
+            <long long>ldx[0],
+            <size_t>y,
+            <long long>ldy[0],
             blockSize[0],
         )
         ierr[0] = 0
@@ -473,9 +522,11 @@ cdef void c_matvec_gpu(
         ierr[0] = 1
 
 
-cdef int c_overlap_start(double *x, double *y, primme_params *primme) noexcept with gil:
-
-
+cdef int c_overlap_start(
+    double *x,
+    double *y,
+    primme_params *primme,
+) noexcept with gil:
     cdef _Context ctx = _context(primme)
     if ctx.overlap is None:
         return 1
@@ -488,8 +539,6 @@ cdef int c_overlap_start(double *x, double *y, primme_params *primme) noexcept w
 
 
 cdef int c_overlap_input_done(primme_params *primme) noexcept with gil:
-
-
     cdef _Context ctx = _context(primme)
     try:
         ctx.overlap.input_done()
@@ -500,8 +549,6 @@ cdef int c_overlap_input_done(primme_params *primme) noexcept with gil:
 
 
 cdef int c_overlap_wait(primme_params *primme, int accept) noexcept with gil:
-
-
     cdef _Context ctx = _context(primme)
     try:
         ctx.overlap.wait(bool(accept))
@@ -511,9 +558,11 @@ cdef int c_overlap_wait(primme_params *primme, int accept) noexcept with gil:
         return 1
 
 
-cdef int c_spec_start(double *x, double *y, primme_params *primme) noexcept with gil:
-
-
+cdef int c_spec_start(
+    double *x,
+    double *y,
+    primme_params *primme,
+) noexcept with gil:
     cdef _Context ctx = _context(primme)
     if ctx.overlap is None:
         return 1
@@ -526,7 +575,6 @@ cdef int c_spec_start(double *x, double *y, primme_params *primme) noexcept with
 
 
 cdef double c_matvec_dot(primme_params *primme) noexcept with gil:
-
     cdef _Context ctx = _context(primme)
     if ctx.overlap is None:
         return 0.0
@@ -537,17 +585,16 @@ cdef double c_matvec_dot(primme_params *primme) noexcept with gil:
         return float("nan")
 
 
+# Register C trampolines for overlapped and speculative matvecs once at import time.
 fq_matvec_overlap_set_(c_overlap_start, c_overlap_input_done, c_overlap_wait)
 fq_spec_overlap_set_(c_spec_start, c_matvec_dot)
 
 
 def spec_chunk_rows():
-
     return int(fq_primme_spec_chunk_rows_())
 
 
 def spec_wait_rows(long long rows):
-
     cdef int err
     with nogil:
         err = fq_primme_spec_wait_rows_(rows)
@@ -555,7 +602,6 @@ def spec_wait_rows(long long rows):
 
 
 def spec_wait_output_free():
-
     with nogil:
         fq_primme_spec_wait_output_free_()
 
@@ -566,7 +612,6 @@ def pooled_basis_reserve(size_t nbytes, int count, size_t device_budget):
     The GPU parts together use at most ``device_budget`` bytes. Returns
     ``(True, "")`` or ``(False, reason)``; a failure leaves nothing reserved.
     """
-
     cdef char why[512]
     cdef int status
     why[0] = 0
@@ -581,14 +626,21 @@ def pooled_basis_plan(size_t nbytes, int count, size_t device_budget):
     Returns ``(ok, reason, host_bytes, numa_node, node_free_bytes)``; ``-1``
     means unknown.
     """
-
     cdef char why[512]
     cdef size_t host = 0
     cdef int node = -1
     cdef long long free_b = -1
     why[0] = 0
-    status = fq_pooled_basis_plan_(nbytes, count, device_budget, &host, &node, &free_b,
-                                   why, sizeof(why))
+    status = fq_pooled_basis_plan_(
+        nbytes,
+        count,
+        device_budget,
+        &host,
+        &node,
+        &free_b,
+        why,
+        sizeof(why),
+    )
     return status == 0, why.decode(errors="replace"), int(host), int(node), int(free_b)
 
 
@@ -597,7 +649,6 @@ def pooled_host_place(size_t address, size_t nbytes):
 
     Returns ``(ok, reason, numa_node)``.
     """
-
     cdef char why[512]
     cdef int node = -1
     cdef int status
@@ -609,13 +660,11 @@ def pooled_host_place(size_t address, size_t nbytes):
 
 def pooled_basis_release():
     """Releases every reserved pooled basis array."""
-
     fq_pooled_basis_release_()
 
 
 def pooled_basis_state():
     """Returns ``(reserved, taken, [(device_bytes, host_bytes), ...])``."""
-
     cdef int reserved = 0
     cdef int taken = 0
     cdef size_t device = 0
@@ -629,23 +678,34 @@ def pooled_basis_state():
 
 
 cdef void c_precond_gpu(
-    void *x, PRIMME_INT *ldx, void *y, PRIMME_INT *ldy, int *blockSize,
-    primme_params *primme, int *ierr
+    void *x,
+    PRIMME_INT *ldx,
+    void *y,
+    PRIMME_INT *ldy,
+    int *blockSize,
+    primme_params *primme,
+    int *ierr,
 ) noexcept with gil:
-
-
+    """GPU preconditioner callback forwarding shifts and raw pointers to ``gpu_precond``."""
     cdef _Context ctx = _context(primme)
     cdef double *shifts = NULL
     cdef int j
     try:
-        if primme_get_member(
-            primme, <primme_params_label>PRIMME_ShiftsForPreconditioner, &shifts
-        ) != 0 or shifts == NULL:
+        if (
+            primme_get_member(
+                primme, <primme_params_label>PRIMME_ShiftsForPreconditioner, &shifts
+            ) != 0
+            or shifts == NULL
+        ):
             raise RuntimeError("PRIMME did not provide ShiftsForPreconditioner")
         shift_list = [shifts[j] for j in range(blockSize[0])]
         ctx.gpu_precond(
-            <size_t>x, <long long>ldx[0], <size_t>y, <long long>ldy[0],
-            blockSize[0], shift_list,
+            <size_t>x,
+            <long long>ldx[0],
+            <size_t>y,
+            <long long>ldy[0],
+            blockSize[0],
+            shift_list,
         )
         ierr[0] = 0
     except BaseException as exc:  # noqa: BLE001
@@ -655,25 +715,34 @@ cdef void c_precond_gpu(
 
 
 cdef void c_precond(
-    void *x, PRIMME_INT *ldx, void *y, PRIMME_INT *ldy, int *blockSize,
-    primme_params *primme, int *ierr
+    void *x,
+    PRIMME_INT *ldx,
+    void *y,
+    PRIMME_INT *ldy,
+    int *blockSize,
+    primme_params *primme,
+    int *ierr,
 ) noexcept with gil:
-
-
+    """Host clamped-Jacobi preconditioner callback."""
     cdef _Context ctx = _context(primme)
     cdef double *shifts = NULL
     cdef int j
     try:
-        if primme_get_member(
-            primme, <primme_params_label>PRIMME_ShiftsForPreconditioner, &shifts
-        ) != 0 or shifts == NULL:
+        if (
+            primme_get_member(
+                primme, <primme_params_label>PRIMME_ShiftsForPreconditioner, &shifts
+            ) != 0
+            or shifts == NULL
+        ):
             raise RuntimeError("PRIMME did not provide ShiftsForPreconditioner")
         if not ctx.host_precond:
             raise RuntimeError("the host preconditioner has no diagonal")
         for j in range(blockSize[0]):
             fq_primme_host_clamped_jacobi(
-                <const double *>ctx.precond_diag_ptr, shifts[j],
-                (<const double *>x) + ldx[0] * j, (<double *>y) + ldy[0] * j,
+                <const double *>ctx.precond_diag_ptr,
+                shifts[j],
+                (<const double *>x) + ldx[0] * j,
+                (<double *>y) + ldy[0] * j,
                 <long long>ctx.n_local,
             )
         ierr[0] = 0
@@ -684,10 +753,13 @@ cdef void c_precond(
 
 
 cdef void c_global_sum_real(
-    void *sendBuf, void *recvBuf, int *count, primme_params *primme, int *ierr
+    void *sendBuf,
+    void *recvBuf,
+    int *count,
+    primme_params *primme,
+    int *ierr,
 ) noexcept with gil:
-
-
+    """MPI ``Allreduce(SUM)`` callback for PRIMME's ``globalSumReal``."""
     cdef _Context ctx = _context(primme)
     cdef object send_arr
     cdef object recv_arr
@@ -699,12 +771,18 @@ cdef void c_global_sum_real(
             raise RuntimeError("PRIMME called globalSumReal with a null recvBuf")
         recv_arr = np.asarray(<double[:count[0]]>recvBuf)
         if sendBuf == recvBuf:
-            ctx.comm.Allreduce(ctx.MPI.IN_PLACE, [recv_arr, ctx.MPI.DOUBLE], op=ctx.MPI.SUM)
+            ctx.comm.Allreduce(
+                ctx.MPI.IN_PLACE, [recv_arr, ctx.MPI.DOUBLE], op=ctx.MPI.SUM
+            )
         else:
             if sendBuf == NULL:
                 raise RuntimeError("PRIMME called globalSumReal with a null sendBuf")
             send_arr = np.asarray(<double[:count[0]]>sendBuf)
-            ctx.comm.Allreduce([send_arr, ctx.MPI.DOUBLE], [recv_arr, ctx.MPI.DOUBLE], op=ctx.MPI.SUM)
+            ctx.comm.Allreduce(
+                [send_arr, ctx.MPI.DOUBLE],
+                [recv_arr, ctx.MPI.DOUBLE],
+                op=ctx.MPI.SUM,
+            )
         ierr[0] = 0
     except BaseException as exc:  # noqa: BLE001
         ctx.exc = exc
@@ -713,10 +791,12 @@ cdef void c_global_sum_real(
 
 
 cdef void c_broadcast_real(
-    void *buffer, int *count, primme_params *primme, int *ierr
+    void *buffer,
+    int *count,
+    primme_params *primme,
+    int *ierr,
 ) noexcept with gil:
-
-
+    """MPI ``Bcast`` callback for PRIMME's ``broadcastReal``."""
     cdef _Context ctx = _context(primme)
     cdef object buf
     try:
@@ -738,7 +818,7 @@ cdef double _EPS23 = 4.0e-11
 
 
 cdef bint _energy_stable(_Context ctx):
-
+    """Return True if the last ``energy_window`` recorded energies are within ``energy_tol``."""
     cdef Py_ssize_t n = len(ctx.history)
     cdef Py_ssize_t j
     cdef double latest
@@ -751,9 +831,13 @@ cdef bint _energy_stable(_Context ctx):
     return True
 
 
-cdef bint _conv_decision(_Context ctx, double value, double resnorm, long long matvecs) except? -1:
-
-
+cdef bint _conv_decision(
+    _Context ctx,
+    double value,
+    double resnorm,
+    long long matvecs,
+) except? -1:
+    """Evaluate residual or energy-stability convergence for one eigenpair."""
     cdef bint target = True
     cdef bint isconv
     if ctx.conv == "abs":
@@ -761,6 +845,7 @@ cdef bint _conv_decision(_Context ctx, double value, double resnorm, long long m
         if isconv:
             ctx.reason = "residual"
         return isconv
+
     isconv = resnorm <= ctx.tol * fmax(_EPS23, fabs(value))
     if ctx.conv == "energy":
         last = len(ctx.history) - 1
@@ -770,30 +855,39 @@ cdef bint _conv_decision(_Context ctx, double value, double resnorm, long long m
             ctx.history[last][1] = value
         else:
             target = False
+
         if target and not isconv and resnorm < ctx.resnorm_cap and _energy_stable(ctx):
             isconv = True
             ctx.reason = "energy"
             ctx.accepted = (int(matvecs), value)
-        elif (not isconv and ctx.accepted is not None and ctx.accepted[0] == matvecs
-              and resnorm < ctx.resnorm_cap and fabs(value - ctx.accepted[1]) <= ctx.energy_tol):
-
-
+        elif (
+            not isconv
+            and ctx.accepted is not None
+            and ctx.accepted[0] == matvecs
+            and resnorm < ctx.resnorm_cap
+            and fabs(value - ctx.accepted[1]) <= ctx.energy_tol
+        ):
             isconv = True
+
     if isconv and ctx.reason is None:
         ctx.reason = "residual"
     return isconv
 
 
 def _test_abort_if_distributed(H, str what):
-
     cdef _Context ctx = _Context(H, None, "abs", 0.0)
     _abort_if_distributed(ctx, what)
 
 
-def _test_conv_sequence(conv, double tol, double energy_tol, int energy_window, double resnorm_cap,
-                        steps, double sign=1.0):
-
-
+def _test_conv_sequence(
+    conv,
+    double tol,
+    double energy_tol,
+    int energy_window,
+    double resnorm_cap,
+    steps,
+    double sign=1.0,
+):
     cdef _Context ctx = _Context.__new__(_Context)
     ctx.conv = conv
     ctx.tol = tol
@@ -809,18 +903,23 @@ def _test_conv_sequence(conv, double tol, double energy_tol, int energy_window, 
 
 
 cdef void c_conv(
-    double *eval, void *evec, double *resNorm, int *isconv,
-    primme_params *primme, int *ierr
+    double *eval,
+    void *evec,
+    double *resNorm,
+    int *isconv,
+    primme_params *primme,
+    int *ierr,
 ) noexcept with gil:
-
-
+    """PRIMME ``convTestFun`` callback applying residual/energy convergence rules."""
     cdef _Context ctx = _context(primme)
     cdef PRIMME_INT matvecs = 0
     cdef double value = eval[0]
     try:
         ctx.checks += 1
         if ctx.conv == "energy":
-            primme_get_member(primme, <primme_params_label>PRIMME_stats_numMatvecs, &matvecs)
+            primme_get_member(
+                primme, <primme_params_label>PRIMME_stats_numMatvecs, &matvecs
+            )
         isconv[0] = 1 if _conv_decision(ctx, value, resNorm[0], int(matvecs)) else 0
         if ctx.monitor is not None:
             ctx.monitor(value, resNorm[0])
@@ -832,8 +931,7 @@ cdef void c_conv(
 
 
 cdef dict _stats(primme_params *pp, np.ndarray rnorms, int nconv):
-
-
+    """Collect PRIMME solver counters, timings, spectral estimates, and residual norms."""
     cdef PRIMME_INT i64
     cdef double d
     out = {}
@@ -850,6 +948,7 @@ cdef dict _stats(primme_params *pp, np.ndarray rnorms, int nconv):
         i64 = 0
         primme_get_member(pp, <primme_params_label>label, &i64)
         out[key] = int(i64)
+
     for key, label in [
         ("elapsedTime", PRIMME_stats_elapsedTime),
         ("timeMatvec", PRIMME_stats_timeMatvec),
@@ -865,6 +964,7 @@ cdef dict _stats(primme_params *pp, np.ndarray rnorms, int nconv):
         d = 0.0
         primme_get_member(pp, <primme_params_label>label, &d)
         out[key] = float(d)
+
     out["rnorms"] = np.array(rnorms[:nconv], copy=True)
     return out
 
@@ -901,8 +1001,7 @@ def eigsh(
     int energy_window=0,
     double resnorm_cap=0.0,
 ):
-
-
+    """Run distributed PRIMME ``dprimme`` or ``cublas_dprimme`` on operator ``H``."""
     cdef primme_params *pp = NULL
     cdef np.ndarray[np.double_t, ndim=1] evals
     cdef np.ndarray[np.double_t, ndim=1] rnorms
@@ -936,6 +1035,7 @@ def eigsh(
         spec_counts[spec_i] = 0
     for spec_i in range(3):
         spec_seconds[spec_i] = 0.0
+
     if k <= 0:
         raise ValueError("k must be positive")
     if use_gpu and not fq_primme_gpu_available_():
@@ -946,6 +1046,7 @@ def eigsh(
         )
 
     try:
+        # Phase 1: validate dimensions and configure primme_params on every rank.
         setup_exc = None
         try:
             fault = _setup_fault_hook(H) if _setup_fault_hook else None
@@ -953,10 +1054,12 @@ def eigsh(
                 raise fault
             if n_local < 0 or n_global < 0 or n_local > n_global:
                 raise ValueError("invalid distributed dimensions")
+
             checked_multiply(checked_multiply(n_local, k), sizeof(double))
             if ncv > 0:
                 checked_multiply(checked_multiply(n_local, ncv), sizeof(double))
                 checked_multiply(checked_multiply(ncv, ncv), sizeof(double))
+
             pp = primme_params_create()
             if pp == NULL:
                 raise MemoryError("could not allocate primme_params")
@@ -984,9 +1087,11 @@ def eigsh(
             # With several ranks, level 1 makes PRIMME print where an internal
             # error happened; at level 0 the resulting MPI abort is unexplained.
             _set_int(
-                pp, PRIMME_printLevel,
+                pp,
+                PRIMME_printLevel,
                 max(printLevel, 1) if H._comm.Get_size() > 1 else printLevel,
             )
+
             if use_gpu:
                 _set_pointer(pp, PRIMME_matrixMatvec, <void *>c_matvec_gpu)
                 own_cublas_handle = fq_primme_cublas_create_()
@@ -1001,6 +1106,7 @@ def eigsh(
                 _set_pointer(pp, PRIMME_matrixMatvec, <void *>c_matvec_gpu)
             else:
                 _set_pointer(pp, PRIMME_matrixMatvec, <void *>c_matvec)
+
             _set_pointer(pp, PRIMME_globalSumReal, <void *>c_global_sum_real)
             _set_pointer(pp, PRIMME_broadcastReal, <void *>c_broadcast_real)
 
@@ -1039,9 +1145,16 @@ def eigsh(
             if initBasisMode:
                 _set_int(pp, PRIMME_initBasisMode, _constant(initBasisMode))
 
-            if primme_get_member(pp, <primme_params_label>PRIMME_maxBasisSize, &basis_size) == 0 and basis_size > 0:
+            if (
+                primme_get_member(
+                    pp, <primme_params_label>PRIMME_maxBasisSize, &basis_size
+                ) == 0
+                and basis_size > 0
+            ):
                 checked_multiply(checked_multiply(n_local, basis_size), sizeof(double))
-                checked_multiply(checked_multiply(basis_size, basis_size), sizeof(double))
+                checked_multiply(
+                    checked_multiply(basis_size, basis_size), sizeof(double)
+                )
 
             evals = np.zeros(k, dtype=np.float64)
             rnorms = np.full(k, np.nan, dtype=np.float64)
@@ -1051,21 +1164,32 @@ def eigsh(
                 gpu_evecs_ptr = <size_t>int(gpu_evecs.data.ptr)
             else:
                 evecs = np.zeros((int(n_local), k), dtype=np.float64, order="F")
-
-                if v0_local is not None:
+                if isinstance(v0_local, SingleEntryStart):
+                    _set_int(pp, PRIMME_initSize, 1)
+                    if v0_local.index is not None:
+                        evecs[v0_local.index, 0] = 1.0
+                elif v0_local is not None:
                     init_size = min(k, v0_local.shape[1])
                     _set_int(pp, PRIMME_initSize, init_size)
-                    evecs[:, :init_size] = np.asarray(v0_local[:, :init_size], dtype=np.float64, order="F")
+                    evecs[:, :init_size] = np.asarray(
+                        v0_local[:, :init_size], dtype=np.float64, order="F"
+                    )
 
                 evals_ptr = &evals[0]
                 evecs_ptr = &evecs[0, 0]
                 rnorms_ptr = &rnorms[0]
         except Exception as exc:
             setup_exc = exc
+
+        # Ensure all ranks agree on setup failures before entering collective PRIMME.
         try:
             raise_on_every_rank(
                 H._comm,
-                None if setup_exc is None else f"{type(setup_exc).__name__}: {setup_exc}",
+                (
+                    None
+                    if setup_exc is None
+                    else f"{type(setup_exc).__name__}: {setup_exc}"
+                ),
                 RuntimeError,
                 "eigensolver setup",
             )
@@ -1073,8 +1197,9 @@ def eigsh(
             if setup_exc is not None:
                 raise agreed from setup_exc
             raise
-        fq_primme_gpu_last_error_clear_()
 
+        # Phase 2: invoke cuBLAS or host PRIMME solver.
+        fq_primme_gpu_last_error_clear_()
         if use_gpu:
             err = fq_cublas_dprimme_(
                 &evals[0], <double *>gpu_evecs_ptr, &rnorms[0], pp
@@ -1083,14 +1208,21 @@ def eigsh(
             fq_primme_host_pinned_set_(1 if pinned_basis else 0)
             fq_primme_spec_set_enabled_(
                 1 if (spec_matvec and ctx.overlap is not None) else 0,
-                <const double *>ctx.precond_diag_ptr if (ctx.host_precond and gpu_precond is None) else NULL,
+                (
+                    <const double *>ctx.precond_diag_ptr
+                    if (ctx.host_precond and gpu_precond is None)
+                    else NULL
+                ),
             )
             with nogil:
                 err = dprimme(evals_ptr, evecs_ptr, rnorms_ptr, pp)
             fq_primme_spec_stats_(spec_counts, spec_seconds)
             fq_primme_spec_set_enabled_(0, NULL)
-            fq_primme_host_pinned_stats_(&pinned_seconds, &pinned_gib, &pinned_registered, &pinned_failed)
+            fq_primme_host_pinned_stats_(
+                &pinned_seconds, &pinned_gib, &pinned_registered, &pinned_failed
+            )
             fq_primme_host_pinned_set_(0)
+
         if err != 0 and not (err == -3 and return_unconverged):
             gpu_error = fq_primme_gpu_last_error_().decode()
             message = f"PRIMME failed with error code {err}"
@@ -1103,6 +1235,7 @@ def eigsh(
                 raise failure from ctx.exc
             raise failure
 
+        # Phase 3: package eigenvalues, eigenvectors, and optional solver statistics.
         init_size_out = 0
         primme_get_member(pp, <primme_params_label>PRIMME_initSize, &init_size_out)
         unconverged = (
@@ -1112,6 +1245,7 @@ def eigsh(
         )
         result = [np.array(evals[:k], copy=True)]
         result[0][unconverged] = np.nan
+
         if return_eigenvectors:
             if use_gpu:
                 # No GPU copy: the pooled basis may still hold the GPU memory it
@@ -1123,6 +1257,7 @@ def eigsh(
             else:
                 result.append(np.array(evecs[:, :k], copy=True, order="F"))
             result[1][:, unconverged] = np.nan
+
         if return_stats:
             stats = _stats(pp, rnorms, k)
             if err != -3:
@@ -1131,6 +1266,7 @@ def eigsh(
                 stats["nconv"] = k - len(unconverged)
             else:
                 stats["nconv"] = int(init_size_out)
+
             if not use_gpu:
                 stats["pinnedBasisGiB"] = float(pinned_gib)
                 stats["pinnedBasisSeconds"] = float(pinned_seconds)
@@ -1138,21 +1274,31 @@ def eigsh(
                 stats["pinnedBasisFailed"] = int(pinned_failed)
                 if spec_matvec:
                     stats["specMatvecs"] = {
-                        "started": int(spec_counts[0]), "taken": int(spec_counts[1]),
-                        "kept": int(spec_counts[2]), "discarded": int(spec_counts[3]),
-                        "onePassOrtho": int(spec_counts[4]), "passSeconds": float(spec_seconds[0]),
-                        "windowSeconds": float(spec_seconds[1]), "allocSeconds": float(spec_seconds[2]),
+                        "started": int(spec_counts[0]),
+                        "taken": int(spec_counts[1]),
+                        "kept": int(spec_counts[2]),
+                        "discarded": int(spec_counts[3]),
+                        "onePassOrtho": int(spec_counts[4]),
+                        "passSeconds": float(spec_seconds[0]),
+                        "windowSeconds": float(spec_seconds[1]),
+                        "allocSeconds": float(spec_seconds[2]),
                     }
                 if ctx.overlap is not None:
                     stats.update(ctx.overlap.stats())
-            stats["convergence"] = {"conv": conv, "reason": ctx.reason, "checks": ctx.checks,
-                                    "history": [tuple(entry) for entry in ctx.history]}
+
+            stats["convergence"] = {
+                "conv": conv,
+                "reason": ctx.reason,
+                "checks": ctx.checks,
+                "history": [tuple(entry) for entry in ctx.history],
+            }
             result.append(stats)
 
         if len(result) == 1:
             return result[0]
         return tuple(result)
     finally:
+        # Unblock speculative worker before closing overlap_matvec and releasing buffers.
         if not use_gpu:
             fq_primme_host_pinned_set_(0)
             fq_primme_spec_unblock_()
@@ -1160,8 +1306,14 @@ def eigsh(
                 overlap_matvec.close()
             fq_primme_spec_set_enabled_(0, NULL)
             fq_primme_spec_release_()
-        if own_cublas_handle != NULL and fq_primme_cublas_destroy_(own_cublas_handle) != 0:
-            warnings.warn("Failed to destroy the PRIMME GPU cuBLAS handle during cleanup", RuntimeWarning)
+        if (
+            own_cublas_handle != NULL
+            and fq_primme_cublas_destroy_(own_cublas_handle) != 0
+        ):
+            warnings.warn(
+                "Failed to destroy the PRIMME GPU cuBLAS handle during cleanup",
+                RuntimeWarning,
+            )
         if pp != NULL:
             primme_free(pp)
             primme_params_destroy(pp)

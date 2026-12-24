@@ -54,6 +54,12 @@ constexpr int kChunks = 8;
 int g_enabled = 0;
 const double* g_diag = nullptr;
 
+// State machine for speculative PRIMME matvec overlap:
+//   g_state == 0: idle
+//   g_state == 1: speculative pass/matvec in flight (host chunks stream into g_t)
+//   g_state == 2: speculative result claimed by PRIMME (waiting for restore/finish)
+// g_mutex + g_cv synchronize chunk readiness (g_rows_ready) and g_y reuse (g_hold_output)
+// between the host pass thread and the GPU matvec worker.
 std::mutex g_mutex;
 std::condition_variable g_cv;
 long long g_rows_ready = 0;
@@ -80,6 +86,8 @@ double seconds_since(std::chrono::steady_clock::time_point t0)
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// Touch one byte per OS page across OpenMP threads before cudaHostRegister so NUMA
+// page placement matches the parallel row-block loops that read/write the buffer.
 void first_touch(char* p, size_t bytes)
 {
 #pragma omp parallel
@@ -89,6 +97,7 @@ void first_touch(char* p, size_t bytes)
         const size_t block = (bytes + threads - 1) / threads;
         const size_t b0 = block * tid;
         const size_t b1 = b0 + block < bytes ? b0 + block : bytes;
+
         for(size_t b = b0; b < b1; b += kPageBytes)
         {
             p[b] = 0;
@@ -105,8 +114,10 @@ void release(Buffer& b)
             cudaHostUnregister(b.ptr);
             cudaGetLastError();
         }
+
         std::free(b.ptr);
     }
+
     b = Buffer{};
 }
 
@@ -116,18 +127,23 @@ int ensure(Buffer& b, size_t bytes)
     {
         return 0;
     }
+
     release(b);
     char* p = static_cast<char*>(std::malloc(bytes));
+
     if(!p)
     {
         return 1;
     }
+
     first_touch(p, bytes);
     const cudaError_t e = cudaHostRegister(p, bytes, cudaHostRegisterDefault);
     b.registered = e == cudaSuccess;
+
     if(!b.registered)
     {
         cudaGetLastError();
+
         if(!g_warned)
         {
             g_warned = true;
@@ -139,11 +155,14 @@ int ensure(Buffer& b, size_t bytes)
             std::fflush(stderr);
         }
     }
+
     b.ptr = reinterpret_cast<double*>(p);
     b.bytes = bytes;
     return 0;
 }
 
+// Signed denominator for Jacobi preconditioning: clamp |d - shift| to >= 1e-10 while
+// preserving sign and propagating NaN (a != a).
 inline double clamp_denominator(double d, double shift)
 {
     const double t = d - shift;
@@ -157,10 +176,12 @@ void reduce_parts(const std::vector<double>& part, int nt, int n, double* out)
     for(int j = 0; j < n; j++)
     {
         double s = 0.0;
+
         for(int i = 0; i < nt; i++)
         {
             s += part[static_cast<size_t>(i) * n + j];
         }
+
         out[j] = s;
     }
 }
@@ -282,22 +303,26 @@ extern "C" int fq_primme_spec_flush(double* W, long long ldW, long long m)
         release_output();
         return 0;
     }
+
     const auto started = std::chrono::steady_clock::now();
     const int n = g_pending.col;
     const double inv = 1.0 / g_pending.rho;
     const double* c = g_pending.c;
     const double* y = g_y.ptr;
     double* out = W + static_cast<long long>(n) * ldW;
+
 #pragma omp parallel for schedule(static)
     for(long long r0 = 0; r0 < m; r0 += kRowBlock)
     {
         const long long r1 = r0 + kRowBlock < m ? r0 + kRowBlock : m;
         const long long nr = r1 - r0;
         double acc[kRowBlock];
+
         for(long long r = 0; r < nr; r++)
         {
             acc[r] = y[r0 + r];
         }
+
         for(int j = 0; j < n; j++)
         {
             const double* w = W + j * ldW + r0;
@@ -308,12 +333,14 @@ extern "C" int fq_primme_spec_flush(double* W, long long ldW, long long m)
                 acc[r] -= cj * w[r];
             }
         }
+
 #pragma omp simd
         for(long long r = 0; r < nr; r++)
         {
             out[r0 + r] = acc[r] * inv;
         }
     }
+
     g_pending.valid = false;
     g_window_seconds += seconds_since(started);
     release_output();
@@ -328,10 +355,14 @@ fq_primme_spec_begin(long long m, int nV, long long ldV, long long ldW, double t
     {
         return 1;
     }
+
     if(g_pending.valid && g_pending.col != nV - 1)
     {
         return 1;
     }
+
+    // Divide rows into ~kChunks aligned to kRowBlock so the GPU worker can overlap
+    // H2D transfers of completed chunks with host computation of later chunks.
     long long chunk = (m + kChunks - 1) / kChunks;
     chunk = ((chunk + kRowBlock - 1) / kRowBlock) * kRowBlock;
     {
@@ -378,11 +409,14 @@ extern "C" void fq_primme_spec_wait_output_free(void)
     g_cv.wait(lock, [] { return !g_hold_output || g_abort; });
 }
 
+// Fused host pass: computes Ritz vector x = V*h, residual w - theta*x (folding in any
+// pending W[:, nV-1] update from g_y in the same pass), and Jacobi-preconditioned
+// correction vector t, publishing each completed chunk to the GPU matvec worker.
 extern "C" int fq_primme_spec_pass(long long m,
                                    int nV,
                                    const double* V,
                                    long long ldV,
-                                   const double* W,
+                                   double* W,
                                    long long ldW,
                                    const double* h,
                                    double theta,
@@ -393,31 +427,40 @@ extern "C" int fq_primme_spec_pass(long long m,
     {
         return 1;
     }
+
     const bool pend = g_pending.valid;
+
     if(pend && g_pending.col != nV - 1)
     {
         return 1;
     }
+
     const auto started = std::chrono::steady_clock::now();
     const int nW = pend ? nV - 1 : nV;
+    const double inv = pend ? 1.0 / g_pending.rho : 1.0;
     double hv[kMaxCols];
     double hw[kMaxCols];
+
     for(int k = 0; k < nV; k++)
     {
         hv[k] = h[k];
         hw[k] = h[k];
     }
+
     double hy = 0.0;
+
     if(pend)
     {
-
+        // Substitute W[:, nW] = (y - sum_{k<nW} c[k] * W[:, k]) / rho into W * h.
         const double hl = h[nV - 1] / g_pending.rho;
         hy = hl;
+
         for(int k = 0; k < nW; k++)
         {
             hw[k] = h[k] - hl * g_pending.c[k];
         }
     }
+
     const double* y = g_y.ptr;
     const double* d = g_diag;
     double* t = g_t.ptr;
@@ -427,6 +470,7 @@ extern "C" int fq_primme_spec_pass(long long m,
         std::lock_guard<std::mutex> lock(g_mutex);
         chunk = g_chunk_rows;
     }
+
     for(long long c0 = 0; c0 < m; c0 += chunk)
     {
         const long long c1 = c0 + chunk < m ? c0 + chunk : m;
@@ -437,6 +481,8 @@ extern "C" int fq_primme_spec_pass(long long m,
             const long long nr = r1 - r0;
             double x[kRowBlock];
             double w[kRowBlock];
+            double pending[kRowBlock];
+
             if(pend)
             {
                 const double* yr = y + r0;
@@ -445,6 +491,7 @@ extern "C" int fq_primme_spec_pass(long long m,
                 {
                     x[r] = 0.0;
                     w[r] = hy * yr[r];
+                    pending[r] = yr[r];
                 }
             }
             else
@@ -455,6 +502,7 @@ extern "C" int fq_primme_spec_pass(long long m,
                     w[r] = 0.0;
                 }
             }
+
             for(int k = 0; k < nV; k++)
             {
                 const double* v = V + k * ldV + r0;
@@ -465,17 +513,43 @@ extern "C" int fq_primme_spec_pass(long long m,
                     x[r] += v[r] * hk;
                 }
             }
+
             for(int k = 0; k < nW; k++)
             {
                 const double* u = W + k * ldW + r0;
                 const double hk = hw[k];
+
+                if(pend)
+                {
+                    const double coefficient = g_pending.c[k];
+#pragma omp simd
+                    for(long long row = 0; row < nr; row++)
+                    {
+                        w[row] += u[row] * hk;
+                        pending[row] -= coefficient * u[row];
+                    }
+                    continue;
+                }
+
 #pragma omp simd
                 for(long long r = 0; r < nr; r++)
                 {
                     w[r] += u[r] * hk;
                 }
             }
+
+            if(pend)
+            {
+                double* column = W + nW * ldW + r0;
+#pragma omp simd
+                for(long long row = 0; row < nr; row++)
+                {
+                    column[row] = pending[row] * inv;
+                }
+            }
+
             double* tr = t + r0;
+
             if(d)
             {
                 const double* dr = d + r0;
@@ -496,12 +570,16 @@ extern "C" int fq_primme_spec_pass(long long m,
                 }
             }
         }
+
         publish_rows(c1, false);
     }
+
     if(m == 0)
     {
         publish_rows(0, false);
     }
+
+    g_pending.valid = false;
     g_pass_seconds += seconds_since(started);
     return 0;
 }

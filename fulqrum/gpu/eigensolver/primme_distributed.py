@@ -13,8 +13,8 @@
 
 from __future__ import annotations
 
-import os
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -22,10 +22,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .. import config
-from ..distributed.rank_agreement import (
-    check_same_choice,
-    run_on_every_rank,
-)
+from ..distributed.factored_diagonal import SingleEntryStart
+from ..distributed.rank_agreement import run_on_every_rank
 
 logger = logging.getLogger(__name__)
 __all__ = [
@@ -85,7 +83,7 @@ def distributed_primme_eigsh(
     method: str = "PRIMME_GD_Olsen_plusK",
     conv: str = "abs",
     precond_diag_local: np.ndarray | None = None,
-    v0_local: np.ndarray | None = None,
+    v0_local: np.ndarray | SingleEntryStart | None = None,
     return_eigenvectors: bool = True,
     return_stats: bool = False,
     return_unconverged: bool = False,
@@ -146,6 +144,8 @@ def distributed_primme_eigsh(
         v0_local: Optional real host starting vector, shape ``(H.n_local,)``, or
             block, shape ``(H.n_local, m)``. Converted to Fortran-order float64;
             at most ``k`` columns are used. ``None`` supplies no starting vectors.
+            A ``SingleEntryStart`` from ``H.lowest_diagonal_start()`` initializes
+            the first column directly in the solver's eigenvector buffer.
         return_eigenvectors: Include local eigenvectors; defaults to True.
         return_stats: Include a statistics dictionary; defaults to False.
         return_unconverged: Allow PRIMME status -3, including non-convergence,
@@ -229,16 +229,36 @@ def distributed_primme_eigsh(
         inputs = _local_inputs(H, precond_diag_local, v0_local)
         backend = _load_backend()
         use_gpu = choose_leg(H, gpu, backend)
-        return backend, use_gpu, _local_callbacks(use_gpu, H, options, *inputs)
+        callbacks = _local_callbacks(use_gpu, H, options, *inputs)
+        if not use_gpu:
+            (
+                callbacks.spec_matvec,
+                callbacks.spec_matvec_reason,
+                callbacks.spec_matvec_override,
+            ) = _host_speculation_mode(H, options, callbacks, backend)
+        return backend, use_gpu, callbacks
 
     backend, use_gpu, callbacks = run_on_every_rank(H._comm, "eigensolver setup", setup)
-    check_same_choice(
-        H._comm, use_gpu, "GPU leg" if use_gpu else "host leg", "eigensolver leg"
-    )
+    _agree_eigensolver_setup(H._comm, use_gpu, callbacks)
+
     if not use_gpu:
         _warn_pooled_basis_on_host_leg(H)
-    callbacks = _finish_callbacks(use_gpu, H, callbacks, options)
+
+    # Disable sparse probing during the pooled-basis warmup matvec so the
+    # all-zero probe vector exercises the dense steady-state buffers (allocating
+    # them before we measure free HBM) and does not trip auto-mode probing.
+    reset_probe = getattr(H, "_reset_sparse_probe", None)
+    if reset_probe is not None and callbacks.pooled_basis:
+        reset_probe(warmup=True)
+
+    try:
+        callbacks = _finish_callbacks(use_gpu, H, callbacks, options)
+    finally:
+        if reset_probe is not None:
+            reset_probe()
+
     started = time.perf_counter()
+
     try:
         result = run_primme(backend, H, options, callbacks)
     except BaseException as exc:
@@ -249,9 +269,11 @@ def distributed_primme_eigsh(
     finally:
         if callbacks.pooled_basis:
             _release_pooled_basis(backend)
+
         if callbacks.primme_comm is not None:
             callbacks.primme_comm.Free()
             callbacks.primme_comm = None
+
     if H._comm.Get_rank() == 0:
         logger.info(
             "PRIMME solve returned: requested_eigenpairs=%d, leg=%s, elapsed=%.2f s",
@@ -260,6 +282,7 @@ def distributed_primme_eigsh(
             time.perf_counter() - started,
             extra={"gpu_rank": 0},
         )
+
     return _host_result(result, use_gpu, options, callbacks.host_evecs)
 
 
@@ -302,7 +325,7 @@ class EigshOptions:
 @dataclass
 class SolverCallbacks:
     precond_diag_local: np.ndarray | None
-    v0_local: np.ndarray | None
+    v0_local: np.ndarray | SingleEntryStart | None
     gpu_evecs: object = None
     gpu_matvec: object = None
     gpu_precond: object = None
@@ -311,6 +334,8 @@ class SolverCallbacks:
     pinned_basis: bool = False
     primme_comm: object = None
     spec_matvec: bool = False
+    spec_matvec_reason: str = ""
+    spec_matvec_override: bool | None = None
     pooled_basis: bool = False
     host_evecs: np.ndarray | None = None
 
@@ -357,7 +382,14 @@ def _local_inputs(H, precond_diag_local, v0_local):
                 "precond_diag_local must have shape "
                 f"({n_local},), got {precond_diag_local.shape}"
             )
-    if v0_local is not None:
+    if isinstance(v0_local, SingleEntryStart):
+        if v0_local.size != n_local or (
+            v0_local.index is not None and not 0 <= v0_local.index < n_local
+        ):
+            raise ValueError(
+                "single-entry start does not match local vector dimensions"
+            )
+    elif v0_local is not None:
         v0_local = np.asarray(v0_local, dtype=np.float64, order="F")
         if v0_local.ndim == 1:
             v0_local = v0_local.reshape((n_local, 1), order="F")
@@ -423,20 +455,23 @@ def _local_callbacks(
 
 
 def _finish_callbacks(use_gpu, H, callbacks, options) -> SolverCallbacks:
-
+    """Complete collective callback setup and wrap callbacks with MPI abort guards."""
     if not use_gpu:
-        _host_leg_collective(H, callbacks)
+        _host_leg_collective(H, callbacks, options)
     elif callbacks.pooled_basis:
         _abort_on_rank_error(_warmup_pooled_basis, H._comm, "warm-up matvec")(
             H, callbacks.gpu_matvec
         )
         _reserve_pooled_basis(H, options)
+
     callbacks.gpu_matvec = _abort_on_rank_error(callbacks.gpu_matvec, H._comm, "matvec")
     callbacks.gpu_precond = _abort_on_rank_error(
         callbacks.gpu_precond, H._comm, "preconditioner"
     )
+
     if callbacks.overlap_matvec is not None:
         callbacks.overlap_matvec = _GuardedOverlap(callbacks.overlap_matvec, H._comm)
+
     return callbacks
 
 
@@ -479,16 +514,26 @@ def _gpu_leg_callbacks(
         _check_gpu_basis_fits(n_local, int(options.ncv))
     callbacks = SolverCallbacks(None, None)
     k = int(options.k)
-    init_size = 0 if v0_local is None else min(k, int(v0_local.shape[1]))
+    sparse_start = isinstance(v0_local, SingleEntryStart)
+    if sparse_start:
+        init_size = 1
+    else:
+        init_size = 0 if v0_local is None else min(k, int(v0_local.shape[1]))
     if pooled_basis:
         callbacks.host_evecs, callbacks.gpu_evecs = _abort_on_rank_error(
             _host_evecs, H._comm, "eigenvector placement"
         )(n_local, k)
-        if init_size:
+        if sparse_start:
+            if v0_local.index is not None:
+                callbacks.host_evecs[v0_local.index, 0] = 1.0
+        elif init_size:
             callbacks.host_evecs[:, :init_size] = v0_local[:, :init_size]
     else:
         callbacks.gpu_evecs = cupy.zeros((n_local, k), dtype=cupy.float64, order="F")
-        if init_size:
+        if sparse_start:
+            if v0_local.index is not None:
+                callbacks.gpu_evecs[v0_local.index, 0] = 1.0
+        elif init_size:
             _copy_to_device_columns(v0_local, callbacks.gpu_evecs, init_size)
     callbacks.gpu_init_size = init_size
     if precond_diag_local is not None:
@@ -604,6 +649,7 @@ def _host_leg_callbacks(H, n_local, precond_diag_local, v0_local) -> SolverCallb
 def _host_leg_local(H, n_local, precond_diag_local, v0_local) -> SolverCallbacks:
 
     callbacks = SolverCallbacks(precond_diag_local, v0_local)
+
     if _on_gpu(precond_diag_local):
         # A device diagonal: the GPU applies the preconditioner to the host
         # vectors, so the host keeps no copy of the diagonal.
@@ -621,29 +667,128 @@ def _host_leg_local(H, n_local, precond_diag_local, v0_local) -> SolverCallbacks
             precond_diag_local, n_local, _pc_tile
         )
         callbacks.precond_diag_local = None
+
     if getattr(H, "supports_device_matvec", False):
-        callbacks.gpu_matvec = _make_host_direct_matvec(H, n_local)
+        callbacks.gpu_matvec = _make_host_direct_matvec(
+            H, n_local, allow_mpi=_worker_allow_mpi(H._comm)
+        )
         callbacks.pinned_basis = bool(config.read("FQ_PRIMME_PINNED_BASIS"))
+
     return callbacks
 
 
-def _host_leg_collective(H, callbacks) -> None:
+def _host_speculation_mode(H, options, callbacks, backend):
+    """Decide whether speculative matvecs should run on the host leg.
+
+    Returns ``(enabled, reason, explicit_override)``. When
+    ``FQ_PRIMME_SPEC_MATVEC`` is not explicitly set, speculation is disabled for
+    small local vector sizes on multi-threaded NCCL solves where the chunked
+    speculation handoff costs more than the overlap saves.
+    """
+    if not getattr(H, "supports_device_matvec", False):
+        return False, "", None
+
+    requested = bool(config.read("FQ_PRIMME_SPEC_MATVEC"))
+    explicit = bool(os.environ.get("FQ_PRIMME_SPEC_MATVEC", "").strip())
+    override = requested if explicit else None
+
+    if explicit or not (
+        getattr(H, "_backend_name", "") == "nccl"
+        and options.k == 1
+        and options.ncv == 4
+        and options.method == "PRIMME_GD_Olsen_plusK"
+        and options.maxBlockSize in (None, 1)
+        and options.which == "SA"
+        and callbacks.precond_diag_local is not None
+        and callbacks.gpu_precond is None
+    ):
+        return requested, "", override
+
+    threads = int(backend.openmp_max_threads())
+    threshold = 0
+
+    if 8 <= threads <= 36:
+        threshold = 262144
+
+    if 32 <= threads <= 36:
+        threshold = 2097152
+
+    rows = int(H.shape[0])
+    ranks = H._comm.Get_size()
+
+    if threshold and rows <= threshold * ranks:
+        reason = (
+            f"bounded default: mean rows {rows}/{ranks} <= {threshold}, "
+            f"OpenMP maximum {threads}; FQ_PRIMME_SPEC_MATVEC=1 overrides"
+        )
+        return False, reason, None
+
+    return requested, "", None
+
+
+def _agree_eigensolver_setup(comm, use_gpu, callbacks):
+    """Collectively verify that all ranks selected the same leg and speculation mode."""
+    reports = comm.allgather(
+        (
+            use_gpu,
+            callbacks.spec_matvec,
+            callbacks.spec_matvec_reason,
+            callbacks.spec_matvec_override,
+        )
+    )
+
+    if len({report[0] for report in reports}) > 1:
+        raise RuntimeError(
+            "eigensolver leg differs across ranks: "
+            + "; ".join(
+                f"rank {rank}: {'GPU' if report[0] else 'host'} leg"
+                for rank, report in enumerate(reports)
+            )
+        )
+
+    if use_gpu:
+        return
+
+    if len({report[3] for report in reports}) > 1:
+        raise RuntimeError("FQ_PRIMME_SPEC_MATVEC differs across ranks")
+
+    # Automatic speculation must be unanimous so every rank enters the same
+    # PRIMME speculative-matvec protocol.
+    callbacks.spec_matvec = all(report[1] for report in reports)
+    callbacks.spec_matvec_reason = next(
+        (report[2] for report in reports if not report[1] and report[2]), ""
+    )
+
+
+def _host_leg_collective(H, callbacks, options=None) -> None:
 
     if getattr(H, "supports_device_matvec", False):
         direct = callbacks.gpu_matvec
         overlap, reason = _host_overlap_mode(H)
+
         if overlap:
             callbacks.overlap_matvec = direct
-            callbacks.spec_matvec = bool(config.read("FQ_PRIMME_SPEC_MATVEC"))
+            if options is None:
+                callbacks.spec_matvec = bool(config.read("FQ_PRIMME_SPEC_MATVEC"))
             if H._comm.Get_size() > 1:
+                # Duplicate the communicator so PRIMME reductions on the main
+                # thread do not collide with any operator traffic on H._comm.
                 callbacks.primme_comm = H._comm.Dup()
+        else:
+            callbacks.spec_matvec = False
+
         spec_blocked = (
             callbacks.spec_matvec
             and callbacks.gpu_precond is not None
             and callbacks.precond_diag_local is None
         )
+
         if H._comm.Get_rank() == 0:
             spec = "on" if callbacks.spec_matvec else "off"
+
+            if overlap and callbacks.spec_matvec_reason:
+                spec = f"off ({callbacks.spec_matvec_reason})"
+
             if spec_blocked:
                 spec = "off (GPU preconditioner)"
                 logger.info(
@@ -651,6 +796,7 @@ def _host_leg_collective(H, callbacks) -> None:
                     "matvecs (the spec pass needs the host preconditioner diagonal)",
                     extra={"gpu_rank": 0},
                 )
+
             logger.info(
                 "PRIMME host leg: page_locked_basis=%s, matvec_overlap=%s (%s), spec_matvec=%s",
                 "on" if callbacks.pinned_basis else "off",
@@ -660,19 +806,82 @@ def _host_leg_collective(H, callbacks) -> None:
                 extra={"gpu_rank": 0},
             )
 
+    if options is not None and logger.isEnabledFor(logging.INFO):
+        _log_host_memory_estimate(H, callbacks, options)
+
+
+def _log_host_memory_estimate(H, callbacks, options):
+
+    n_local = int(H.n_local)
+    ncv = int(options.ncv or 0)
+    k = int(options.k)
+
+    if min(n_local, ncv, k) <= 0:
+        return
+
+    budget_spec = (
+        callbacks.spec_matvec
+        and callbacks.overlap_matvec is not None
+        and callbacks.gpu_precond is None
+        and k == 1
+        and (options.maxBlockSize or 0) <= 1
+        and ncv <= 64
+    )
+    vector_gib = 8 * n_local / 2**30
+    basis = 2 * ncv * vector_gib
+    speculative = 2 * vector_gib if budget_spec else 0.0
+    working = k * vector_gib
+    rank = H._comm.Get_rank()
+    logger.info(
+        "PRIMME host memory estimate (rank %d, FP64): V+W=%.3f GiB, "
+        "spec T+Y=%.3f GiB, working eigenvectors=%.3f GiB, total additional=%.3f GiB",
+        rank,
+        basis,
+        speculative,
+        working,
+        basis + speculative + working,
+        extra={"gpu_rank": rank},
+    )
+
+
+def _worker_allow_mpi(comm) -> bool:
+    """Return whether the matvec worker thread may safely invoke MPI collectives."""
+    if comm.Get_size() == 1:
+        return True
+
+    from ..distributed.local_comm import LocalComm  # noqa: PLC0415
+
+    if isinstance(comm, LocalComm):
+        return True
+
+    from mpi4py import MPI  # noqa: PLC0415
+
+    return MPI.Query_thread() == MPI.THREAD_MULTIPLE
+
 
 def _host_overlap_mode(H):
+    """Collectively decide whether host-leg PRIMME can overlap matvecs on a worker thread.
 
+    Overlapping runs ``H._matvec`` on a background thread while PRIMME runs
+    orthogonalization and MPI reductions on the main thread. Without
+    ``MPI_THREAD_MULTIPLE``, the worker thread must not call MPI, so only the
+    NCCL backend is eligible (and only when sparse-probe and diagnostic MPI
+    collectives are not required inside the matvec).
+    """
     if not config.read("FQ_PRIMME_OVERLAP_MATVEC"):
         return False, "FQ_PRIMME_OVERLAP_MATVEC is off"
+
     comm = H._comm
+
     if comm.Get_size() == 1:
         return True, "one rank"
+
     from ..distributed.diagnostics import _debug_matvec_enabled  # noqa: PLC0415
     from ..distributed.local_comm import LocalComm  # noqa: PLC0415
 
     if isinstance(comm, LocalComm):
         return False, "in-process ranks"
+
     from mpi4py import MPI  # noqa: PLC0415
 
     backend = getattr(H, "_backend_name", "")
@@ -681,16 +890,27 @@ def _host_overlap_mode(H):
         settings is not None and any(vars(settings).values())
     )
     multiple = MPI.Query_thread() == MPI.THREAD_MULTIPLE
+
     if diagnostics:
         local, reason = False, "matvec diagnostics run MPI collectives"
     elif backend == "nccl":
-        local, reason = True, "nccl backend"
+        if multiple:
+            local, reason = True, "nccl backend"
+        elif getattr(H, "_sparse_mode", "off") == "probe":
+            local, reason = (
+                False,
+                "nccl backend with FQ_MATVEC_WITH_SP_VEC=probe requires MPI_THREAD_MULTIPLE",
+            )
+        else:
+            local, reason = True, "nccl backend (worker MPI disabled)"
     elif multiple:
         local, reason = True, f"{backend} backend with MPI_THREAD_MULTIPLE"
     else:
         local, reason = False, f"{backend} backend without MPI_THREAD_MULTIPLE"
+
     if not comm.allreduce(int(local), op=MPI.MIN):
         return False, reason if not local else "off on another rank"
+
     return True, reason
 
 
@@ -1026,7 +1246,16 @@ def _release_pooled_basis(backend) -> None:
 
 
 class _HostDirectMatvec:
-    def __init__(self, H, n_local: int):
+    """Host-leg GPU matvec adapter supporting synchronous and overlapped/speculative runs.
+
+    When overlapped, ``start()`` launches ``_run()`` on a daemon worker thread so
+    PRIMME can continue host linear algebra concurrently. ``_input_ready`` marks
+    when ``x_ptr`` has been copied to the GPU and may be overwritten by PRIMME;
+    in speculative mode, ``_copy_in_chunks()`` streams ``x_ptr`` as PRIMME
+    produces it and waits on ``spec_wait_output_free()`` before writing ``y_ptr``.
+    """
+
+    def __init__(self, H, n_local: int, allow_mpi: bool = True):
 
         import ctypes  # noqa: PLC0415
 
@@ -1034,6 +1263,7 @@ class _HostDirectMatvec:
 
         self._H = H
         self._cupy = cupy
+        self._allow_mpi = bool(allow_mpi)
         n = int(n_local)
         self._d_x = cupy.empty(n, dtype=cupy.float64)
         self._d_y = cupy.empty(n, dtype=cupy.float64)
@@ -1067,6 +1297,7 @@ class _HostDirectMatvec:
 
         if self._thread is not None:
             raise RuntimeError("an overlapped matvec is still running")
+
         self._error = None
         self._spec = bool(spec)
         self._input_ready.clear()
@@ -1081,6 +1312,7 @@ class _HostDirectMatvec:
     def _run(self, x_ptr, y_ptr, spec):
 
         started = time.perf_counter()
+
         try:
             with self._cupy.cuda.Device(self._device):
                 try:
@@ -1089,16 +1321,31 @@ class _HostDirectMatvec:
                     else:
                         self._d_x.set(self._host(x_ptr))
                 finally:
+                    # Unblock PRIMME as soon as x_ptr is copied (or failed) so it
+                    # can reuse the host input buffer or observe the error.
                     self._input_ready.set()
-                self._H._matvec(self._d_x, out=self._d_y)
+
+                # Suppress sparse probing when worker MPI is disallowed so no
+                # MPI collectives run on this background thread without
+                # MPI_THREAD_MULTIPLE.
+                self._H._matvec(
+                    self._d_x, out=self._d_y, allow_sparse_probe=self._allow_mpi
+                )
+
                 if spec:
                     from cupy import cublas  # noqa: PLC0415
 
                     cublas.dot(self._d_x, self._d_y, out=self._d_dot)
+
                 self._cupy.cuda.runtime.deviceSynchronize()
+
                 if spec:
+                    # Wait until PRIMME releases the speculative output slot
+                    # before copying the GPU result back to host memory.
                     self._backend.spec_wait_output_free()
+
                 self._d_y.get(out=self._host(y_ptr))
+
                 if spec:
                     self._dot = float(self._d_dot.get()[0])
         except BaseException as exc:  # noqa: BLE001
@@ -1112,11 +1359,13 @@ class _HostDirectMatvec:
         n = self._d_x.size
         chunk = max(1, int(self._backend.spec_chunk_rows()))
         host = self._host(x_ptr)
+
         for r0 in range(0, n, chunk):
             r1 = min(n, r0 + chunk)
             if not self._backend.spec_wait_rows(r1):
                 raise RuntimeError("the speculative pass was aborted")
             self._d_x[r0:r1].set(host[r0:r1])
+
         if n == 0 and not self._backend.spec_wait_rows(0):
             raise RuntimeError("the speculative pass was aborted")
 
@@ -1127,20 +1376,25 @@ class _HostDirectMatvec:
     def input_done(self):
 
         self._input_ready.wait()
+
         if self._error is not None:
             raise self._error
 
     def wait(self, accept):
 
         started = time.perf_counter()
+
         if self._thread is not None:
             self._thread.join()
             self._thread = None
+
         self._wait_seconds += time.perf_counter() - started
+
         if accept:
             self._accepted += 1
         else:
             self._discarded += 1
+
         if self._error is not None:
             error, self._error = self._error, None
             raise error
@@ -1152,6 +1406,7 @@ class _HostDirectMatvec:
             if self._thread.is_alive():
                 return False
             self._thread = None
+
         return True
 
     def stats(self):
@@ -1202,9 +1457,9 @@ class _GuardedOverlap:
         self.dot = inner.dot
 
 
-def _make_host_direct_matvec(H, n_local: int):
+def _make_host_direct_matvec(H, n_local: int, allow_mpi: bool = True):
 
-    return _HostDirectMatvec(H, n_local)
+    return _HostDirectMatvec(H, n_local, allow_mpi=allow_mpi)
 
 
 def _clamped_jacobi_kernel():
@@ -1222,12 +1477,13 @@ def _clamped_jacobi_kernel():
 
 def _make_host_gpu_precond(precond_diag_local, n_local: int, tile_rows: int):
 
-    import cupy
+    import cupy  # noqa: PLC0415
 
     n = int(n_local)
     T = max(1, min(int(tile_rows), n if n > 0 else 1))
     factored = precond_diag_local if _is_factored(precond_diag_local) else None
     on_device = factored is not None or _is_device_array(precond_diag_local)
+
     if on_device:
         diag_host = None
         d_diag = precond_diag_local
@@ -1236,6 +1492,7 @@ def _make_host_gpu_precond(precond_diag_local, n_local: int, tile_rows: int):
         diag_host = np.ascontiguousarray(
             np.asarray(precond_diag_local, dtype=np.float64)
         )
+
     fused = _clamped_jacobi_kernel()
 
     def _coherent(ptr, count):
@@ -1250,22 +1507,28 @@ def _make_host_gpu_precond(precond_diag_local, n_local: int, tile_rows: int):
     def _block_precond(x_ptr, ldx, y_ptr, ldy, block_size, shifts):
 
         diag_ptr = 0 if on_device else int(diag_host.ctypes.data)
+
         for j in range(block_size):
             xj = int(x_ptr) + 8 * int(ldx) * j
             yj = int(y_ptr) + 8 * int(ldy) * j
             s = float(shifts[j])
+
             for off in range(0, n, T):
                 m = min(T, n - off)
                 d_x = _coherent(xj + 8 * off, m)
                 d_y = _coherent(yj + 8 * off, m)
+
                 if factored is not None:
                     factored.apply_shifted_inverse(d_x, d_y, s, offset=off)
                     continue
+
                 if on_device:
                     d_d = d_diag[off : off + m]
                 else:
                     d_d = _coherent(diag_ptr + 8 * off, m)
+
                 fused(d_x, d_d, s, d_y)
+
         cupy.cuda.runtime.deviceSynchronize()
 
     return _block_precond

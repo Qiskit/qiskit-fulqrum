@@ -65,7 +65,20 @@ index 21a300f..508f0b1 100644
  /*******************************************************************************
   * Subroutine Num_larnv_Sprimme - x(0:n*incy-1:incy) = rand(0:n-1)
   ******************************************************************************/
-@@ -1016,7 +1072,10 @@ int Num_larnv_Sprimme(int idist, PRIMME_INT *iseed, PRIMME_INT length,
+@@ -1014,9 +1070,23 @@ int Num_larnv_Sprimme(int idist, PRIMME_INT *iseed, PRIMME_INT length,
+    PRIMME_INT fq_chunk = min(length, FQ_CUBLAS_TILE_ROWS);
+    PRIMME_INT i0;
++#  ifdef USE_DOUBLE_CUBLAS
++   extern int fq_cuda_larnv(int64_t *, int64_t, double *, cudaStream_t)
++         __attribute__((weak));
++   if (idist == 2 && fq_cuda_larnv) {
++      cudaStream_t stream;
++      CHKERRGPUBLAS(cublasGetStream(*(cublasHandle_t *)ctx.queue, &stream));
++      int status = fq_cuda_larnv(iseed, length, (double *)x, stream);
++      if (status < 0) CHKERR(PRIMME_UNEXPECTED_FAILURE);
++      if (status > 0) return 0;
++   }
++#  endif
     CHKERR(Num_malloc_SHprimme(fq_chunk, &x_host, ctx));
     for (i0 = 0; i0 < length; i0 += fq_chunk) {
        PRIMME_INT n0 = min(fq_chunk, length - i0);
