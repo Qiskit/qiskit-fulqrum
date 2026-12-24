@@ -13,13 +13,14 @@
 
 import logging
 import time
+from functools import partial
 
 import cupy
 import numpy as np
 
 from ..common.wide import check_width, popcount_w
 from ..distributed.rank_agreement import raise_on_every_rank, run_on_every_rank
-from .device import DeviceLayout
+from .device import DEVICE_RESERVE_BYTES, DeviceLayout
 from .host_words import host_module, key_rows
 from .plan import LayoutPlan, agree
 from .tile_dispatch import ENGINES
@@ -27,6 +28,9 @@ from .tile_dispatch import ENGINES
 MAX_KEY_WORDS = 2
 
 DEFAULT_NUM_SLICES = 4
+GROUP_INDEXES = ("stored", "bitmap", "auto")
+# Options supported by the bitmap index; non-default values for others fall back to "stored".
+BITMAP_INDEX_OPTIONS = ("alpha_kind", "beta_kind", "release_host_copies")
 logger = logging.getLogger(__name__)
 
 
@@ -65,9 +69,25 @@ class FullStrsGPUHamiltonian:
             for any set of keys. ``"auto"`` uses ``"tile"`` when it can, and
             ``"general"`` otherwise. ``"tile"`` raises an error when it cannot
             run. The ``engine`` attribute shows the engine in use. Both
-            engines use the same key order. For only a few matvecs, use
-            ``"general"``: the tile engine can take longer to build at high
-            orbital counts.
+            engines use the same key order with the stored group index. For
+            only a few matvecs, use ``"general"``: the tile engine can take
+            longer to build at high orbital counts.
+        group_index: How the general engine indexes connected determinant
+            groups (exposed on ``self.group_index``; affects ``keys`` order):
+
+            - ``"bitmap"``: Rebuilds groups on the GPU each matvec. Uses much
+              less memory but can be slower. Multi-rank runs require a GPU
+              communication backend and store the index plus two full-length
+              vectors per GPU. Raises ``ValueError`` if >64 alpha or >127 beta
+              strings share one single-change key.
+            - ``"stored"``: Precomputes and keeps all groups in memory.
+            - ``"auto"``: Uses ``"stored"`` on multi-rank runs or when stored
+              groups fit in GPU memory (or are smaller than the bitmap index);
+              otherwise ``"bitmap"``.
+            - ``None`` (default): Uses ``"bitmap"`` when supported (single
+              rank, or multi-rank with a GPU communication backend, within the
+              string-sharing limits and default options); otherwise
+              ``"stored"``.
 
     Raises:
         ValueError: Keys, operator terms or the engine are unsupported.
@@ -95,7 +115,16 @@ class FullStrsGPUHamiltonian:
         "vectors": "halo",
     }
 
-    def __init__(self, operator, keys, *, comm=None, engine="auto", _options=None):
+    def __init__(
+        self,
+        operator,
+        keys,
+        *,
+        comm=None,
+        engine="auto",
+        group_index=None,
+        _options=None,
+    ):
         started = time.perf_counter()
         options = dict(self._DEFAULT_OPTIONS)
         unknown = sorted(set(_options or {}) - set(options))
@@ -122,6 +151,10 @@ class FullStrsGPUHamiltonian:
 
         if engine not in ENGINES:
             raise ValueError(f"engine must be one of {ENGINES}, got {engine!r}")
+        if group_index is not None and group_index not in GROUP_INDEXES:
+            raise ValueError(
+                f"group_index must be None or one of {GROUP_INDEXES}, got {group_index!r}"
+            )
         if comm is None:
             from mpi4py import MPI  # noqa: PLC0415
 
@@ -141,6 +174,7 @@ class FullStrsGPUHamiltonian:
             comm, "input keys", lambda: key_rows(keys, num_orbitals)
         )
         self._key_words = np.shape(keys)[1] // 2
+        self.group_index = "stored"
         self._tile = None
         self._block = None
         self._copies = None
@@ -163,6 +197,7 @@ class FullStrsGPUHamiltonian:
             and groups == "by_rows"
             and atomic_reduce is False
             and vectors == "halo"
+            and group_index != "bitmap"
         )
         if engine == "tile" and not defaults:
             raise ValueError(
@@ -174,6 +209,8 @@ class FullStrsGPUHamiltonian:
             and self._init_tile(operator, keys, num_orbitals, engine, started)
         ):
             return
+        fallback = group_index != "bitmap"
+        group_index = self._group_index_to_try(group_index, options)
         self._binned = bool(binned)
         self._block = None
         self._copies = None
@@ -250,6 +287,20 @@ class FullStrsGPUHamiltonian:
                 str(t): v for t, v in auto_candidates.items()
             }
         self.plan = plan
+        if group_index != "stored" and self._init_bitmap(
+            operator,
+            keys,
+            num_orbitals,
+            alpha_kind,
+            beta_kind,
+            group_index,
+            fallback,
+            int(num_slices),
+            device_budget_bytes,
+        ):
+            agree(comm, self.plan)
+            self._log_ready(started)
+            return
         if copies > 1:
             self._init_copies(
                 operator,
@@ -302,15 +353,139 @@ class FullStrsGPUHamiltonian:
         self.diag_local = np.array(self._host.diagonal_view(), dtype=np.float64)
         self._log_ready(started)
 
+    def _group_index_to_try(self, group_index, options):
+        """Resolve ``group_index`` (including ``None``) to ``"stored"``, ``"bitmap"``, or ``"auto"``."""
+        if group_index == "auto" and self._comm.Get_size() > 1:
+            return "stored"
+        if group_index is not None:
+            return group_index
+        if any(
+            value != self._DEFAULT_OPTIONS[name]
+            for name, value in options.items()
+            if name not in BITMAP_INDEX_OPTIONS
+        ):
+            return "stored"
+        if self._comm.Get_size() == 1:
+            return "bitmap"
+
+        from ..distributed._collective import backend_for  # noqa: PLC0415
+
+        if not backend_for(self._comm)[0].needs_pinned_staging:
+            return "bitmap"
+        if self._comm.Get_rank() == 0:
+            logger.warning(
+                "The bitmap group index needs a GPU communication backend, such as "
+                "NCCL. Using the stored group index instead.",
+                extra={"gpu_rank": 0},
+            )
+        return "stored"
+
+    def _init_bitmap(
+        self,
+        operator,
+        keys,
+        num_orbitals,
+        alpha_kind,
+        beta_kind,
+        group_index,
+        fallback,
+        num_slices,
+        device_budget_bytes,
+    ):
+        """Initialize the bitmap index; return False to fall back to stored groups.
+
+        If ``fallback`` is False, raise ``ValueError`` when the bitmap index cannot run.
+        """
+        from ..distributed._collective import backend_for  # noqa: PLC0415
+        from .bitmap import (  # noqa: PLC0415
+            BitmapHost,
+            BitmapLayout,
+            GroupFinder,
+            unsupported_reason,
+        )
+        from .bitmap_rows import distribute_dets  # noqa: PLC0415
+        from .full_vectors import FullVectorExchange  # noqa: PLC0415
+
+        comm = self._comm
+        size, rank = comm.Get_size(), comm.Get_rank()
+        if size > 1:
+            error = (
+                "the full-vector form needs a device backend (NCCL), not a host-staged one"
+                if backend_for(comm)[0].needs_pinned_staging
+                else None
+            )
+            raise_on_every_rank(comm, error, what="full-vector exchange")
+        index, block, strings = distribute_dets(
+            comm, keys, num_orbitals, alpha_kind, beta_kind
+        )
+        reason = unsupported_reason(index)
+        if reason is not None:
+            if not fallback:
+                raise ValueError(f"group_index='bitmap' cannot run: {reason}")
+            if rank == 0:
+                logger.warning(
+                    "Using the stored group index: %s.", reason, extra={"gpu_rank": 0}
+                )
+            return False
+        finder = run_on_every_rank(
+            comm, "bitmap index", partial(GroupFinder, index, rank=rank, size=size)
+        )
+        del index
+        if group_index == "auto" and _stored_groups_fit(
+            finder, block.num_rows, num_slices, device_budget_bytes
+        ):
+            del finder
+            cupy.get_default_memory_pool().free_all_blocks()
+            return False
+
+        module = host_module(self._key_words)
+        reference = np.array([spin_strings[0] for spin_strings in strings])
+        self._host = run_on_every_rank(
+            comm,
+            "table build",
+            lambda: BitmapHost(module, operator, block, reference),
+        )
+        self._stream = cupy.cuda.Stream(non_blocking=True)
+        num_rows = block.n_local
+        if size > 1:
+            stride = int(block.block_starts[1])
+            num_rows = size * stride
+            self._block = block
+            self._halo = FullVectorExchange(comm, stride, block.n_local)
+            self._full = (self._halo, stride)
+
+        def allocate_device():
+            if size > 1:
+                self._x_ext = cupy.zeros(num_rows, dtype=np.float64)
+                self._y_ext = cupy.zeros(num_rows, dtype=np.float64)
+            return BitmapLayout(self._host, finder, strings, num_rows)
+
+        self._layout = run_on_every_rank(comm, "device layout", allocate_device)
+        if self._release_host_copies:
+            self._host.release_tables()
+        self.group_index = "bitmap"
+        self.plan.measured["group_index"] = "bitmap"
+        self._is_primary = True
+        self.n_local = block.n_local
+        self.row_start = block.row_start
+        self.plan.share_starts = [int(row) for row in block.block_starts]
+        self.shape = (block.num_rows, block.num_rows)
+        self.dtype = np.dtype(np.float64)
+        self.supports_device_matvec = True
+        self.diag_local = self._host.diagonal
+        return True
+
     def _init_tile(self, operator, keys, num_orbitals, engine, started):
 
         from ..distributed.dist_matvec_tile_resident import (  # noqa: PLC0415
             TileGPUResidentHamiltonian,
         )
         from .distribute import distribute_keys, redistribute  # noqa: PLC0415
-        from .tile_dispatch import beta_cuts, prepare  # noqa: PLC0415
+        from .tile_dispatch import beta_cuts, may_be_product, prepare  # noqa: PLC0415
 
         comm = self._comm
+        if engine == "auto" and not may_be_product(comm, keys, self._key_words):
+            return False
         block = distribute_keys(comm, keys, num_orbitals)
         prepared, reason = prepare(comm, operator, block, self._key_words, num_orbitals)
         if prepared is None:
@@ -685,8 +860,12 @@ class FullStrsGPUHamiltonian:
 
     @property
     def keys(self):
-        """Return this rank's post-distribution keys as a uint64 ``(n_local, 2W)`` copy, alpha
-        words then beta words, sorted by ``(beta, alpha)``."""
+        """Return a copy of this rank's keys as uint64 ``(n_local, 2W)`` (alpha words, then beta).
+
+        Order depends on ``group_index``: ``"stored"`` sorts by ``(beta, alpha)``; ``"bitmap"``
+        orders each spin's strings by decreasing determinant count, then keys by
+        ``(alpha_id, beta_id)``.
+        """
         if self._tile is not None:
             return self._tile_keys.copy()
         if self._block is not None:
@@ -710,10 +889,15 @@ class FullStrsGPUHamiltonian:
 
     @property
     def device_bytes(self):
-        """The device memory of the stored groups, tables, keys, diagonal and matvec buffers, in bytes."""
+        """Device memory used by the group index, tables, diagonal, buffers, and keys (bytes)."""
         if self._tile is not None:
             return dict(self._tile.predicted_hbm_bytes)
-        return self._layout.device_bytes()
+        total = self._layout.device_bytes()
+        if self.group_index == "bitmap":
+            total += sum(
+                buf.nbytes for buf in (self._x_ext, self._y_ext) if buf is not None
+            )
+        return total
 
     def _matvec(self, x, out=None):
 
@@ -798,8 +982,8 @@ class FullStrsGPUHamiltonian:
         self._halo.run(self._x_ext[:own], self._x_ext[own:], self._stream)
         return self._x_ext
 
-    def _rdm_own_keys(self):
-
+    def _rdm_keys(self):
+        """Collectively return ``(all_gpu_keys, local_gpu_keys)`` referenced by the groups."""
         if self._copies is not None:
             first = self._host.share[0]
         elif self._full is not None:
@@ -807,7 +991,23 @@ class FullStrsGPUHamiltonian:
         else:
             first = 0
         row_words = 2 * self._key_words
-        return self._layout.keys[row_words * first : row_words * (first + self.n_local)]
+        own = slice(row_words * first, row_words * (first + self.n_local))
+        if self.group_index != "bitmap":
+            return self._layout.keys, self._layout.keys[own]
+
+        def upload():
+            with self._stream:
+                keys = cupy.zeros(row_words * self._layout.num_rows, dtype=np.uint64)
+            keys[own].set(self.keys.ravel(), stream=self._stream)
+            self._stream.synchronize()
+            return keys
+
+        keys = run_on_every_rank(self._comm, "full-string RDM keys", upload)
+        if self._full is not None:
+            self._full[0].allgather(
+                keys.view(np.float64), self._stream, width=row_words
+            )
+        return keys, keys[own]
 
     def compute_rdms(self, x, *, rank=1, spin_summed=False):
         """Collectively compute RDMs from this rank's NumPy or CuPy state slice, shape
@@ -861,6 +1061,25 @@ def _orbitals(operator):
             f"the operator must have an even, positive qubit count, got {width}"
         )
     return width // 2
+
+
+def _stored_groups_fit(finder, num_rows, num_slices, device_budget_bytes):
+    """Return True if the stored groups fit in GPU memory or are smaller than the bitmap index."""
+    cupy.get_default_memory_pool().free_all_blocks()
+    bitmap_bytes = finder.device_bytes()
+    stored_bytes = 4 * finder.num_members + 6 * finder.num_groups
+    # The fixed-order reduce holds one position per member and one value per member of a chunk,
+    # and each row can appear in every chunk.
+    needed = (
+        stored_bytes
+        + 4 * finder.num_members
+        + 8 * (finder.num_members // num_slices + num_rows * num_slices)
+        + 24 * num_rows
+    )
+    if device_budget_bytes is None:
+        free = cupy.cuda.runtime.memGetInfo()[0] - DEVICE_RESERVE_BYTES
+        device_budget_bytes = free + bitmap_bytes - 16 * num_rows
+    return needed <= device_budget_bytes or stored_bytes <= bitmap_bytes
 
 
 class _TileHost:

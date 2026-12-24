@@ -63,16 +63,21 @@ def squeeze_rows(keys):
 
 
 @requires_gpu
-def test_two_word_matvec_equals_the_core_hamiltonian():
+@pytest.mark.parametrize("group_index", ["stored", "bitmap"])
+def test_two_word_matvec_equals_the_core_hamiltonian(group_index):
     from fulqrum.gpu.full_strs import FullStrsGPUHamiltonian  # noqa: PLC0415
 
     _op, _keys, op, keys = padded(31)
-    H = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0])
-    assert H.keys.shape[1] == 4
-    reference = cpu_reference(op, H.keys, NORB)
+    H = FullStrsGPUHamiltonian(
+        op, keys, comm=LocalComm.create(1)[0], group_index=group_index
+    )
+    assert H.keys.shape[1] == 4 and H.group_index == group_index
+    # The reference orders its vectors by key.
+    order = np.lexsort(H.keys.T)
+    reference = cpu_reference(op, H.keys[order], NORB)
     x = np.random.default_rng(3).normal(size=H.n_local)
-    expected = reference.matvec(x)
-    got = H.matvec(x)
+    expected = reference.matvec(x[order])
+    got = H.matvec(x)[order]
     assert np.max(np.abs(got - expected)) <= 1e-12 * np.max(np.abs(expected))
 
 
@@ -135,9 +140,13 @@ def test_forced_two_words_match_one_word(monkeypatch):
     # slices: the same groups are summed in a different order.
     op, keys, _wide_op, _wide_keys = padded(41, rows=2000)
     monkeypatch.delenv("FQ_FORCE_KEY_WORDS", raising=False)
-    narrow = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0])
+    narrow = FullStrsGPUHamiltonian(
+        op, keys, comm=LocalComm.create(1)[0], group_index="stored"
+    )
     monkeypatch.setenv("FQ_FORCE_KEY_WORDS", "2")
-    wide = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0])
+    wide = FullStrsGPUHamiltonian(
+        op, keys, comm=LocalComm.create(1)[0], group_index="stored"
+    )
     assert wide.keys.shape[1] == 4 and not wide.keys[:, [1, 3]].any()
     np.testing.assert_array_equal(wide.keys[:, [0, 2]], narrow.keys)
     x = np.random.default_rng(7).normal(size=narrow.n_local)

@@ -658,6 +658,19 @@ class DeviceLayout:
                     *args, first, count, cls, bucket, ranges, x.data.ptr, stream.ptr, y
                 )
 
+    def group_views(self, stream):
+        """Yield ``(cls, view, row_ranges)`` for each non-empty group class in each chunk."""
+        streamed = 0
+        for chunk in range(len(self.views)):
+            classes, slot = self._classes(chunk, stream, streamed % NUM_SLOTS)
+            streamed += 0 if slot is None else 1
+            ranges = tuple(self.kinds[self.unit_kind[chunk]][:4])
+            for cls, view in enumerate(classes):
+                if view.num_members:
+                    yield cls, view, ranges
+            if slot is not None:
+                slot.released = stream.record()
+
     def class_partials(self, x, chunk, cls, stream, binned=True):
 
         if self.partials is None:

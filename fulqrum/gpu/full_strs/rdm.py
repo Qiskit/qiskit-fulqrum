@@ -84,53 +84,42 @@ def _half_visits(ham):
     return 2 if ham._block is None or ham._full is not None else 1
 
 
-def _launch_pairs(ham, x_ext, arrays, stream, half=0):
+def _launch_pairs(ham, keys, x_ext, arrays, stream, half=0):
 
     from . import kernel_launch  # noqa: PLC0415
-    from .device import NUM_SLOTS  # noqa: PLC0415
 
     layout = ham._layout
     pointers = {name: int(arrays[name].data.ptr) for name in ARRAY_NAMES[:9]}
     halo = layout.halo_keys.data.ptr if layout.halo_keys.size else 0
-    streamed = 0
-    for chunk in range(len(layout.views)):
-        classes, slot = layout._classes(chunk, stream, streamed % NUM_SLOTS)
-        streamed += 0 if slot is None else 1
-        ranges = tuple(layout.kinds[layout.unit_kind[chunk]][:4])
-        for cls, view in enumerate(classes):
-            if not view.num_members:
-                continue
-            for bucket in range(len(view.bucket_start) - 1):
-                first = view.bucket_start[bucket]
-                count = view.bucket_start[bucket + 1] - first
-                if count > 0:
-                    kernel_launch.launch_rdm_groups(
-                        layout.keys.data.ptr,
-                        halo,
-                        layout.key_rows,
-                        ham.num_orbitals,
-                        view.members,
-                        view.offsets,
-                        first,
-                        count,
-                        cls,
-                        ranges,
-                        x_ext.data.ptr,
-                        pointers,
-                        stream.ptr,
-                        bucket,
-                        half,
-                        layout.key_words,
-                    )
-        if slot is not None:
-            slot.released = stream.record()
+    for cls, view, ranges in layout.group_views(stream):
+        for bucket in range(len(view.bucket_start) - 1):
+            first = view.bucket_start[bucket]
+            count = view.bucket_start[bucket + 1] - first
+            if count > 0:
+                kernel_launch.launch_rdm_groups(
+                    keys.data.ptr,
+                    halo,
+                    layout.key_rows,
+                    ham.num_orbitals,
+                    view.members,
+                    view.offsets,
+                    first,
+                    count,
+                    cls,
+                    ranges,
+                    x_ext.data.ptr,
+                    pointers,
+                    stream.ptr,
+                    bucket,
+                    half,
+                    layout.key_words,
+                )
 
 
-def _launch_diagonal(ham, x, arrays, stream):
+def _launch_diagonal(ham, keys, x, arrays, stream):
 
     from . import kernel_launch  # noqa: PLC0415
 
-    keys = ham._rdm_own_keys()
     for sectors, name in enumerate(("pairs_alpha", "pairs_beta", "pairs_mixed")):
         kernel_launch.launch_pair_occupation(
             keys.data.ptr,
@@ -252,7 +241,10 @@ def compute_rdms_full_strs(ham, x, *, rank=1, spin_summed=False):
     mpi = mpi_namespace(comm)
     stream = ham._stream
     shapes = _array_shapes(m)
-    _check_memory(cupy, comm, 8 * (sum(shapes.values()) + ham.n_local))
+    need = 8 * (sum(shapes.values()) + ham.n_local)
+    if ham.group_index == "bitmap":
+        need += 16 * ham._key_words * ham._layout.num_rows
+    _check_memory(cupy, comm, need)
     caller = cupy.cuda.get_current_stream()
     stream.wait_event(caller.record())
     half = min(comm.allgather(_half_visits(ham)))
@@ -269,11 +261,12 @@ def compute_rdms_full_strs(ham, x, *, rank=1, spin_summed=False):
 
     state, arrays = run_on_every_rank(comm, "full-string RDM buffers", allocate)
     x_ext = ham._rdm_input(state)
+    keys, own_keys = ham._rdm_keys()
 
     def launch():
 
-        _launch_pairs(ham, x_ext, arrays, stream, half)
-        _launch_diagonal(ham, state, arrays, stream)
+        _launch_pairs(ham, keys, x_ext, arrays, stream, half)
+        _launch_diagonal(ham, own_keys, state, arrays, stream)
 
     run_on_every_rank(comm, "full-string RDM kernels", launch)
     raw = run_on_every_rank(

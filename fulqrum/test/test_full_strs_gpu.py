@@ -263,14 +263,16 @@ def test_hamiltonian_contract_and_eigensolve():
     H = FullStrsGPUHamiltonian(op, keys)
     assert H.shape == (H.n_local, H.n_local)
     assert H.supports_device_matvec and H._is_primary
-    cpu = cpu_hamiltonian(op, H.keys, 10)
+    order = np.lexsort((H.keys[:, 0], H.keys[:, 1]))
+    cpu = cpu_hamiltonian(op, H.keys[order], 10)
     x = rng.normal(size=H.n_local)
-    expected = cpu.matvec(x)
+    expected = np.empty(H.n_local)
+    expected[order] = cpu.matvec(x[order])
     assert np.max(np.abs(H.matvec(x) - expected)) / np.max(np.abs(expected)) <= 1e-12
     d_y = H.matvec(cupy.asarray(x))
     assert isinstance(d_y, cupy.ndarray)
     np.testing.assert_allclose(
-        H.diag_local, np.asarray(cpu.diagonal_vector()).real, rtol=0, atol=1e-12
+        H.diag_local[order], np.asarray(cpu.diagonal_vector()).real, rtol=0, atol=1e-12
     )
     evals, _, stats = distributed_primme_eigsh(
         H,
