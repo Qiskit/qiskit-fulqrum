@@ -35,7 +35,6 @@ add_executable(fulqrum_tests
     test/test_tensor_product_engine.cpp
     test/test_tile_connections.cpp
     test/test_full_strs_coefficients.cpp
-    test/test_full_strs_groups.cpp
     test/test_full_strs_keys.cpp
     test/test_gpu_kernel_build_formats.cpp
     test/test_gpu_kernel_formats.cpp

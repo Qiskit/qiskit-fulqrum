@@ -127,7 +127,7 @@ inline std::array<Word, W> key_string(const Word* keys, const std::int64_t row, 
     return out;
 }
 
-/** Returns sorted unique strings for one spin (0 = alpha, 1 = beta). */
+/** Returns the different strings of one spin (0 is alpha, 1 is beta) in ascending order. */
 template <std::size_t W>
 inline std::vector<std::array<Word, W>>
 unique_strings(const Word* keys, const std::int64_t num_rows, const int spin)
@@ -152,7 +152,7 @@ unique_strings(const Word* keys, const std::int64_t num_rows, const int spin)
     return out;
 }
 
-/** Maps each key's spin string (0 = alpha, 1 = beta) to its index in `strings`. */
+/** Finds the position of one spin string of each key in a list of different strings. */
 template <std::size_t W>
 inline void string_ids(const Word* strings,
                        const std::int64_t num_strings,

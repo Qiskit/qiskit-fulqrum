@@ -28,20 +28,11 @@
 #include "../../../core/src/base.hpp"
 #include "../../../core/src/element_evaluator.hpp"
 #include "../../../core/src/qubit_oper.hpp"
+#include "clique_class.hpp"
 #include "keys.hpp"
 
 namespace fq::full_strs
 {
-
-enum MoveClass : int
-{
-    kAlphaSingle = 0,
-    kAlphaDouble = 1,
-    kBetaSingle = 2,
-    kBetaDouble = 3,
-    kMixed = 4,
-    kNumClasses = 5
-};
 
 inline constexpr std::array<std::int8_t, 16> kDoubleSlot = {
     -1, -1, -1, 0, -1, 1, 2, -1, -1, 2, 1, -1, 0, -1, -1, -1};
@@ -571,39 +562,6 @@ struct TableSpec
     std::array<Word, 2 * W> reference{};
 };
 
-template <std::size_t W>
-inline TableSpec<W> store_spec(const KeyStore<W>& store)
-{
-    TableSpec<W> spec;
-    spec.num_alpha = store.num_alpha;
-    spec.num_beta = store.num_beta;
-    std::int64_t best_column = 0;
-    for(std::int64_t column = 1; column < store.num_columns(); column++)
-    {
-        const std::size_t c = static_cast<std::size_t>(column);
-        const std::size_t b = static_cast<std::size_t>(best_column);
-        if(store.column_start[c + 1] - store.column_start[c] >
-           store.column_start[b + 1] - store.column_start[b])
-        {
-            best_column = column;
-        }
-    }
-    std::int64_t best_line = 0;
-    for(std::int64_t line = 1; line < store.num_lines(); line++)
-    {
-        const std::size_t l = static_cast<std::size_t>(line);
-        const std::size_t b = static_cast<std::size_t>(best_line);
-        if(store.line_start[l + 1] - store.line_start[l] >
-           store.line_start[b + 1] - store.line_start[b])
-        {
-            best_line = line;
-        }
-    }
-    std::copy_n(store.column_alpha(best_column), W, spec.reference.data());
-    std::copy_n(store.line_beta(best_line), W, spec.reference.data() + W);
-    return spec;
-}
-
 struct TableFailure
 {
     std::int64_t group = -1;
@@ -986,9 +944,9 @@ inline CoefficientTables<W, T> build_coefficients(const OperatorTerms<W>& terms,
 }
 
 /**
- * Compiles <=2-orbital diagonal terms into constant/single/pair tables for fast evaluation.
+ * The diagonal terms as energies of occupied orbitals and orbital pairs.
  *
- * Spin-orbital indexing: alpha [0, N), beta [N, 2N). Higher-order terms remain in `many`.
+ * Alpha orbitals come first, then beta orbitals. Terms on more than two orbitals stay as masks.
  */
 template <std::size_t W, typename T>
 class DiagonalEnergies
@@ -1007,46 +965,41 @@ public:
         }
     }
 
+    /**
+     * The tables as one vector: the constant, the number of terms on more than two orbitals, the
+     * single energies of the 2n orbitals, then the pair energies (row p, column q, set for p > q).
+     */
+    std::vector<T> flat() const
+    {
+        std::vector<T> out{constant, T(static_cast<double>(many.real_values.size()))};
+        out.insert(out.end(), single.begin(), single.end());
+        out.insert(out.end(), pair.begin(), pair.end());
+        return out;
+    }
+
     /** Sets out[row] to the diagonal element of each key. */
     void evaluate(const Word* keys, const std::int64_t num_rows, T* out) const
     {
 #pragma omp parallel
         {
             Orbitals orbitals;
-            std::vector<T> field; // Pair energy of each opposite-spin orbital with the cached spin.
-            T cached_energy = T(0);
-            const Word* cached_key = nullptr;
-            int cached_spin = 0;
+            std::vector<T> field; // Pair energy of each beta orbital with the alpha string.
+            T alpha_energy = T(0);
+            const Word* alpha = nullptr;
 #pragma omp for schedule(static)
             for(std::int64_t row = 0; row < num_rows; row++)
             {
                 const Word* key = keys + static_cast<std::size_t>(row) * 2 * W;
-                const bool same_cached =
-                    cached_key != nullptr &&
-                    std::equal(key + static_cast<std::size_t>(cached_spin) * W,
-                               key + static_cast<std::size_t>(cached_spin + 1) * W,
-                               cached_key + static_cast<std::size_t>(cached_spin) * W);
-                if(!same_cached)
+                if(alpha == nullptr || !std::equal(key, key + W, alpha))
                 {
-                    cached_spin = 0;
-                    if(row + 1 < num_rows)
-                    {
-                        const Word* next = key + 2 * W;
-                        if(!std::equal(key, key + W, next) &&
-                           std::equal(key + W, key + 2 * W, next + W))
-                        {
-                            cached_spin = 1;
-                        }
-                    }
-                    cached_key = key;
-                    const int count = list_spin(key, cached_spin, orbitals);
-                    cached_energy = constant + string_energy(orbitals, count);
-                    set_field(orbitals, count, cached_spin, field);
+                    alpha = key;
+                    const int count = list_spin(key, 0, orbitals);
+                    alpha_energy = constant + string_energy(orbitals, count);
+                    set_field(orbitals, count, field);
                 }
 
-                const int other_spin = 1 - cached_spin;
-                const int count = list_spin(key, other_spin, orbitals);
-                T energy = cached_energy + string_energy(orbitals, count);
+                const int count = list_spin(key, 1, orbitals);
+                T energy = alpha_energy + string_energy(orbitals, count);
                 for(int k = 0; k < count; k++)
                 {
                     energy += field[orbitals[static_cast<std::size_t>(k)]];
@@ -1094,31 +1047,14 @@ private:
         return energy;
     }
 
-    void set_field(const Orbitals& cached,
-                   const int count,
-                   const int cached_spin,
-                   std::vector<T>& field) const
+    void set_field(const Orbitals& alpha, const int count, std::vector<T>& field) const
     {
         field.assign(size, T(0));
-        const std::size_t n = static_cast<std::size_t>(num_orbitals);
-        if(cached_spin == 0)
+        for(std::size_t beta = static_cast<std::size_t>(num_orbitals); beta < size; beta++)
         {
-            for(std::size_t beta = n; beta < size; beta++)
+            for(std::size_t k = 0; k < static_cast<std::size_t>(count); k++)
             {
-                for(std::size_t k = 0; k < static_cast<std::size_t>(count); k++)
-                {
-                    field[beta] += pair[beta * size + cached[k]];
-                }
-            }
-        }
-        else
-        {
-            for(std::size_t alpha = 0; alpha < n; alpha++)
-            {
-                for(std::size_t k = 0; k < static_cast<std::size_t>(count); k++)
-                {
-                    field[alpha] += pair[cached[k] * size + alpha];
-                }
+                field[beta] += pair[beta * size + alpha[k]];
             }
         }
     }
