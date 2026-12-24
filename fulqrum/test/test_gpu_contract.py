@@ -288,7 +288,7 @@ def test_metadata_export_does_not_allocate_product_diagonal(monkeypatch):
 
 
 def test_full_string_host_inputs_stay_map_free():
-    from fulqrum.gpu.full_strs.host import HostOperator
+    from fulqrum.gpu.full_strs.host_words import host_module
 
     op = _lih_operator()
     half = op.width // 2
@@ -299,9 +299,8 @@ def test_full_string_host_inputs_stay_map_free():
         [(int(label[half:], 2), int(label[:half], 2)) for label in labels],
         dtype=np.uint64,
     )
-    host = HostOperator(op, keys)
-    np.testing.assert_array_equal(host.sorted_keys(), keys)
-    assert np.isfinite(host.matvec(np.ones(host.num_rows))).all()
+    host = host_module(1).OperatorValues(op, keys, keys[0])
+    assert np.isfinite(host.diagonal_view()).all() and len(host.diagonal_view()) == len(keys)
     assert subspace._storage_state()["map_build_count"] == 0
 
 

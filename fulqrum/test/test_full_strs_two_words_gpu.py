@@ -11,14 +11,13 @@
 # that they have been altered from the originals.
 
 
-import itertools
 import random
 
 import numpy as np
 import pytest
 
 from fulqrum.gpu.distributed.local_comm import LocalComm, run_ranks
-from fulqrum.test.test_full_strs_gpu import requires_gpu
+from fulqrum.test.gpu_support import requires_gpu
 from fulqrum.test.test_full_strs_two_words import (
     cpu_reference,
     from_words,
@@ -63,15 +62,12 @@ def squeeze_rows(keys):
 
 
 @requires_gpu
-@pytest.mark.parametrize("group_index", ["stored", "bitmap"])
-def test_two_word_matvec_equals_the_core_hamiltonian(group_index):
+def test_two_word_matvec_equals_the_core_hamiltonian():
     from fulqrum.gpu.full_strs import FullStrsGPUHamiltonian  # noqa: PLC0415
 
     _op, _keys, op, keys = padded(31)
-    H = FullStrsGPUHamiltonian(
-        op, keys, comm=LocalComm.create(1)[0], group_index=group_index
-    )
-    assert H.keys.shape[1] == 4 and H.group_index == group_index
+    H = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0], engine="general")
+    assert H.keys.shape[1] == 4
     # The reference orders its vectors by key.
     order = np.lexsort(H.keys.T)
     reference = cpu_reference(op, H.keys[order], NORB)
@@ -82,17 +78,15 @@ def test_two_word_matvec_equals_the_core_hamiltonian(group_index):
 
 
 @requires_gpu
-@pytest.mark.parametrize("vectors", ["halo", "full"])
-def test_two_word_ranks_equal_one_rank(vectors):
+def test_two_word_ranks_equal_one_rank():
     from fulqrum.gpu.full_strs import FullStrsGPUHamiltonian  # noqa: PLC0415
 
     _op, _keys, op, keys = padded(37, rows=1500)
-    one = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0])
+    one = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0], engine="general")
     x = np.random.default_rng(5).normal(size=one.n_local)
     expected = dict(zip(map(tuple, one.keys.tolist()), one.matvec(x)))
     by_key = dict(zip(map(tuple, one.keys.tolist()), x))
     parts = np.array_split(keys, 3)
-    groups = "by_key" if vectors == "full" else "by_rows"
 
     def body(comm):
         import cupy  # noqa: PLC0415
@@ -102,7 +96,7 @@ def test_two_word_ranks_equal_one_rank(vectors):
             op,
             parts[comm.Get_rank()],
             comm=comm,
-            _options={"groups": groups, "vectors": vectors},
+            engine="general",
         )
         local = np.array([by_key[tuple(row)] for row in H.keys.tolist()])
         return H.keys, H.matvec(local)
@@ -116,37 +110,15 @@ def test_two_word_ranks_equal_one_rank(vectors):
     assert worst <= 1e-12 * scale
 
 
-def group_multiset(H):
-    from fulqrum.gpu.full_strs.host import CLASSES  # noqa: PLC0415
-
-    host = H._host
-    groups = []
-    for chunk in range(host.num_chunks):
-        for cls in range(len(CLASSES)):
-            members, sizes, _starts = host.chunk_views(chunk, cls)
-            offsets = np.concatenate([[0], np.cumsum(sizes, dtype=np.int64)])
-            groups += [
-                (cls, tuple(sorted(members[a:b].tolist())))
-                for a, b in itertools.pairwise(offsets)
-            ]
-    return sorted(groups)
-
-
 @requires_gpu
 def test_forced_two_words_match_one_word(monkeypatch):
     from fulqrum.gpu.full_strs import FullStrsGPUHamiltonian  # noqa: PLC0415
 
-    # Key slices hash every key word, so the zero high words move groups between
-    # slices: the same groups are summed in a different order.
     op, keys, _wide_op, _wide_keys = padded(41, rows=2000)
     monkeypatch.delenv("FQ_FORCE_KEY_WORDS", raising=False)
-    narrow = FullStrsGPUHamiltonian(
-        op, keys, comm=LocalComm.create(1)[0], group_index="stored"
-    )
+    narrow = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0], engine="general")
     monkeypatch.setenv("FQ_FORCE_KEY_WORDS", "2")
-    wide = FullStrsGPUHamiltonian(
-        op, keys, comm=LocalComm.create(1)[0], group_index="stored"
-    )
+    wide = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0], engine="general")
     assert wide.keys.shape[1] == 4 and not wide.keys[:, [1, 3]].any()
     np.testing.assert_array_equal(wide.keys[:, [0, 2]], narrow.keys)
     x = np.random.default_rng(7).normal(size=narrow.n_local)
@@ -154,26 +126,6 @@ def test_forced_two_words_match_one_word(monkeypatch):
     got = wide.matvec(x)
     assert np.max(np.abs(got - expected)) <= 1e-13 * np.max(np.abs(expected))
     np.testing.assert_array_equal(wide.diag_local, narrow.diag_local)
-    narrow_groups, wide_groups = group_multiset(narrow), group_multiset(wide)
-    assert len(wide_groups) == len(narrow_groups) > 1000
-    assert wide_groups == narrow_groups
-
-
-@requires_gpu
-def test_forced_two_words_with_one_slice_match_one_word_bit_for_bit(monkeypatch):
-    from fulqrum.gpu.full_strs import FullStrsGPUHamiltonian  # noqa: PLC0415
-
-    op, keys, _wide_op, _wide_keys = padded(41, rows=2000)
-    monkeypatch.delenv("FQ_FORCE_KEY_WORDS", raising=False)
-    narrow = FullStrsGPUHamiltonian(
-        op, keys, comm=LocalComm.create(1)[0], _options={"num_slices": 1}
-    )
-    monkeypatch.setenv("FQ_FORCE_KEY_WORDS", "2")
-    wide = FullStrsGPUHamiltonian(
-        op, keys, comm=LocalComm.create(1)[0], _options={"num_slices": 1}
-    )
-    x = np.random.default_rng(7).normal(size=narrow.n_local)
-    np.testing.assert_array_equal(wide.matvec(x), narrow.matvec(x))
 
 
 @requires_gpu
@@ -181,8 +133,8 @@ def test_two_word_rdms_equal_the_unpadded_rdms():
     from fulqrum.gpu.full_strs import FullStrsGPUHamiltonian  # noqa: PLC0415
 
     small_op, small_keys, op, keys = padded(43, rows=600)
-    narrow = FullStrsGPUHamiltonian(small_op, small_keys, comm=LocalComm.create(1)[0])
-    wide = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0])
+    narrow = FullStrsGPUHamiltonian(small_op, small_keys, comm=LocalComm.create(1)[0], engine="general")
+    wide = FullStrsGPUHamiltonian(op, keys, comm=LocalComm.create(1)[0], engine="general")
     rows = squeeze_rows(wide.keys)
     index = {(int(a), int(b)): i for i, (a, b) in enumerate(narrow.keys.tolist())}
     order = np.array([index[row] for row in rows])

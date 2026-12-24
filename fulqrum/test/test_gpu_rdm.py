@@ -478,7 +478,7 @@ def keyed_state(keys):
     return {(int(keys[i, 0]), int(keys[i, 1])): values[j] for j, i in enumerate(order)}
 
 
-def full_strs_rdms(operator, keys, ranks=1, **options):
+def full_strs_rdms(operator, keys, ranks=1, rank=2, **options):
     from fulqrum.gpu.distributed.local_comm import LocalComm, run_ranks  # noqa: PLC0415
     from fulqrum.gpu.full_strs.hamiltonian import FullStrsGPUHamiltonian  # noqa: PLC0415
 
@@ -498,9 +498,9 @@ def full_strs_rdms(operator, keys, ranks=1, **options):
 
     if ranks == 1:
         h = FullStrsGPUHamiltonian(
-            operator, keys, _options={"num_slices": 3, **options}
+            operator, keys, engine="general", _options=options
         )
-        return h.compute_rdms(state_of(h), rank=2), oracle
+        return h.compute_rdms(state_of(h), rank=rank), oracle
     parts = np.array_split(
         keys[np.random.default_rng(ranks).permutation(keys.shape[0])], ranks
     )
@@ -511,9 +511,10 @@ def full_strs_rdms(operator, keys, ranks=1, **options):
             operator,
             parts[comm.Get_rank()],
             comm=comm,
-            _options={"num_slices": 3, **options},
+            engine="general",
+            _options=options,
         )
-        return h.compute_rdms(state_of(h), rank=2)
+        return h.compute_rdms(state_of(h), rank=rank)
 
     results = run_ranks(LocalComm.create(ranks, timeout=600.0), body)
     for other in results[1:]:
@@ -546,8 +547,7 @@ def test_full_strs_rdms_match_the_oracle_on_complete_h5():
 @pytest.mark.skipif(
     COMM.Get_size() > 1, reason="full-string RDM tests run in the one-process suite"
 )
-@pytest.mark.parametrize("residency", ["auto", "streamed"])
-def test_full_strs_rdms_match_the_oracle_on_a_fe4s4_subset(fe4s4, residency):
+def test_full_strs_rdms_match_the_oracle_on_a_fe4s4_subset(fe4s4):
     op, half, *_ = fe4s4
     keys = product_keys(half[:40], half[:40])
     keys = keys[
@@ -557,16 +557,13 @@ def test_full_strs_rdms_match_the_oracle_on_a_fe4s4_subset(fe4s4, residency):
             )
         )
     ]
-    rdms, oracle = full_strs_rdms(op, keys, residency=residency)
+    rdms, oracle = full_strs_rdms(op, keys)
     assert largest_error(rdms, oracle) < TOLERANCE
 
 
 FULL_STRS_MODES = [
     {},
-    {"copies": 2},
-    {"groups": "by_key"},
-    {"groups": "by_key", "vectors": "full"},
-    {"residency": "streamed"},
+    {"lines_blocks": 2, "lines_chunk_bytes": 20_000},
 ]
 
 
@@ -575,7 +572,7 @@ FULL_STRS_MODES = [
 )
 @pytest.mark.parametrize("ranks", [2, 4])
 @pytest.mark.parametrize(
-    "mode", FULL_STRS_MODES, ids=["by_rows", "copies2", "by_key", "full", "streamed"]
+    "mode", FULL_STRS_MODES, ids=["default", "two_blocks_small_chunks"]
 )
 def test_full_strs_rdms_on_in_process_ranks_match_the_oracle(ranks, mode):
     op, alpha, beta = chain_qubit_operator(5, 1)
@@ -586,66 +583,12 @@ def test_full_strs_rdms_on_in_process_ranks_match_the_oracle(ranks, mode):
 @pytest.mark.skipif(
     COMM.Get_size() > 1, reason="full-string RDM tests run in the one-process suite"
 )
-def test_full_strs_half_visits_equal_both_visits(fe4s4, monkeypatch):
-    from fulqrum.gpu.full_strs import rdm as fs_rdm  # noqa: PLC0415
-    from fulqrum.gpu.full_strs.hamiltonian import FullStrsGPUHamiltonian  # noqa: PLC0415
-
-    op, half_strings, *_ = fe4s4
-    keys = product_keys(half_strings[:40], half_strings[:40])
-    keys = keys[
-        np.sort(
-            np.random.default_rng(5).choice(
-                keys.shape[0], keys.shape[0] // 2, replace=False
-            )
-        )
-    ]
-    h = FullStrsGPUHamiltonian(op, keys, _options={"num_slices": 3})
-    amplitude = keyed_state(keys)
-    x = np.array([amplitude[(int(a), int(b))] for a, b in h.keys], dtype=np.float64)
-    assert fs_rdm._half_visits(h) == 2
-    half = h.compute_rdms(x, rank=2)
-    monkeypatch.setattr(fs_rdm, "_half_visits", lambda ham: 1)
-    by_keys = h.compute_rdms(x, rank=2)
-    monkeypatch.setattr(fs_rdm, "_half_visits", lambda ham: 0)
-    both = h.compute_rdms(x, rank=2)
-    assert largest_error(half, both) < TOLERANCE
-    assert largest_error(by_keys, both) < TOLERANCE
-
-
-@pytest.mark.skipif(
-    COMM.Get_size() > 1, reason="full-string RDM tests run in the one-process suite"
-)
-@pytest.mark.parametrize(
-    "mode, half",
-    [
-        ({}, 0),
-        ({"copies": 2}, 0),
-        ({"groups": "by_key"}, 1),
-        ({"groups": "by_key", "vectors": "full"}, 2),
-    ],
-    ids=["by_rows", "copies2", "by_key", "full"],
-)
-def test_full_strs_half_visits_only_where_outputs_are_sources(mode, half):
-    from fulqrum.gpu.distributed.local_comm import LocalComm, run_ranks  # noqa: PLC0415
-    from fulqrum.gpu.full_strs import rdm as fs_rdm  # noqa: PLC0415
-    from fulqrum.gpu.full_strs.hamiltonian import FullStrsGPUHamiltonian  # noqa: PLC0415
-
+@pytest.mark.parametrize("mode", FULL_STRS_MODES, ids=["default", "two_blocks_small_chunks"])
+def test_full_strs_one_particle_rdms_on_four_ranks_match_the_oracle(mode):
     op, alpha, beta = chain_qubit_operator(5, 1)
-    keys = product_keys(alpha, beta)
-    parts = np.array_split(keys, 2)
-
-    def body(comm):
-        cupy.cuda.Device(0).use()
-        return fs_rdm._half_visits(
-            FullStrsGPUHamiltonian(
-                op,
-                parts[comm.Get_rank()],
-                comm=comm,
-                _options={"num_slices": 3, **mode},
-            )
-        )
-
-    assert run_ranks(LocalComm.create(2, timeout=600.0), body) == [half, half]
+    gammas, oracle = full_strs_rdms(op, product_keys(alpha, beta), ranks=4, rank=1, **mode)
+    for got, want in zip(gammas, oracle[0]):
+        assert float(np.abs(np.asarray(got) - np.asarray(want)).max()) < TOLERANCE
 
 
 @pytest.mark.parametrize("grid", [(1, 1), (1, 4), (4, 1), (2, 3), (4, 8), (8, 8)])
@@ -720,7 +663,7 @@ def clustered_keys_with_an_isolated_block(size, seed):
 @pytest.mark.skipif(
     COMM.Get_size() > 1, reason="full-string RDM tests run in the one-process suite"
 )
-def test_full_strs_rdms_with_a_halo_free_rank_match_one_rank():
+def test_full_strs_rdms_with_an_isolated_block_match_one_rank():
     from fulqrum.gpu.distributed.local_comm import LocalComm, run_ranks  # noqa: PLC0415
     from fulqrum.gpu.full_strs.hamiltonian import FullStrsGPUHamiltonian  # noqa: PLC0415
     from fulqrum.test.test_full_strs_coefficients import random_operator  # noqa: PLC0415
@@ -741,18 +684,15 @@ def test_full_strs_rdms_with_a_halo_free_rank_match_one_rank():
                 operator,
                 parts[comm.Get_rank()],
                 comm=comm,
-                _options={"num_slices": 2, "recut": False},
+                engine="general",
             )
             local = np.array([x[index[(int(a), int(b))]] for a, b in h.keys])
-            return h.num_halo, h.compute_rdms(local, rank=2)
+            return h.compute_rdms(local, rank=2)
 
         return run_ranks(LocalComm.create(ranks, timeout=300.0), body)
 
-    ((_, reference),) = run(1)
-    results = run(size)
-    halos = [num_halo for num_halo, _ in results]
-    assert 0 in halos and any(num_halo > 0 for num_halo in halos), halos
-    for _, rdms in results:
+    (reference,) = run(1)
+    for rdms in run(size):
         assert largest_error(rdms, reference) < TOLERANCE
 
 

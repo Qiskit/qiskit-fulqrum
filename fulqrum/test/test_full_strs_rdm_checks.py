@@ -19,16 +19,18 @@ import pytest
 
 from fulqrum.gpu.distributed.local_comm import LocalComm, run_ranks
 
+LAYOUT = SimpleNamespace(classes=("alpha", "beta", "mixed"), mixed=object())
+
 
 def test_a_bad_input_on_one_rank_raises_on_every_rank(monkeypatch):
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace())
-    from fulqrum.gpu.full_strs.rdm import compute_rdms_full_strs  # noqa: PLC0415
+    from fulqrum.gpu.full_strs.rdm import compute_lines_rdm2  # noqa: PLC0415
 
     def body(comm):
-        ham = SimpleNamespace(_comm=comm, num_orbitals=4, n_local=3)
+        ham = SimpleNamespace(_comm=comm, num_orbitals=4, n_local=3, _layout=LAYOUT)
         x = np.zeros(2 if comm.Get_rank() == 1 else 3)
         try:
-            compute_rdms_full_strs(ham, x, rank=2)
+            compute_lines_rdm2(ham, x)
         except ValueError as error:
             return str(error)
         return None
@@ -48,9 +50,9 @@ def test_rank_and_width_checks_keep_their_messages(
     monkeypatch, rank, orbitals, message
 ):
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace())
-    from fulqrum.gpu.full_strs.rdm import compute_rdms_full_strs  # noqa: PLC0415
+    from fulqrum.gpu.full_strs.rdm import _lines_sums  # noqa: PLC0415
 
     comm = LocalComm.create(1)[0]
-    ham = SimpleNamespace(_comm=comm, num_orbitals=orbitals, n_local=3)
+    ham = SimpleNamespace(_comm=comm, num_orbitals=orbitals, n_local=3, _layout=LAYOUT)
     with pytest.raises(ValueError, match=message):
-        compute_rdms_full_strs(ham, np.zeros(3), rank=rank)
+        _lines_sums(ham, np.zeros(3), rank)

@@ -19,32 +19,23 @@ import numpy as np
 import pytest
 
 import fulqrum as fq
-from fulqrum.convert.integrals import (
-    fcidump_to_fq_fermionic_op,
-    integrals_to_fq_fermionic_op,
-)
-from fulqrum.gpu.full_strs.host import HostOperator
+from fulqrum.convert.integrals import fcidump_to_fq_fermionic_op
+from fulqrum.gpu.full_strs.host_words import host_module
+from fulqrum.test.full_strs_cases import CASES, hermitian_terms, random_operator  # noqa: F401
+from fulqrum.test.second_quantization import reference_matvec
 
 FE4S4 = Path(__file__).parent / "data" / "fe4s4"
 MOVES = [(1, 0), (2, 0), (0, 1), (0, 2), (1, 1)]
 
 
-def random_operator(norb, seed, active=None):
-    """Return the qubit operator of random 8-fold symmetric integrals in block layout."""
-    rng = np.random.default_rng(seed)
-    orbitals = np.arange(norb) if active is None else np.asarray(active)
-    m = orbitals.size
-    h_active = rng.normal(size=(m, m))
-    h_active = 0.5 * (h_active + h_active.T)
-    v_active = 0.1 * rng.normal(size=(m, m, m, m))
-    v_active = v_active + v_active.transpose(1, 0, 2, 3)
-    v_active = v_active + v_active.transpose(0, 1, 3, 2)
-    v_active = v_active + v_active.transpose(2, 3, 0, 1)
-    h = np.zeros((norb, norb))
-    v = np.zeros((norb, norb, norb, norb))
-    h[np.ix_(orbitals, orbitals)] = h_active
-    v[np.ix_(orbitals, orbitals, orbitals, orbitals)] = v_active
-    return integrals_to_fq_fermionic_op(h, v, constant=0.5).extended_jw_transformation()
+def operator_values(op, keys):
+    """Return the ``OperatorValues`` of an operator and the unique keys it was built on.
+
+    The first key is the reference of the tables; all keys have the same electron counts.
+    """
+    rows = np.unique(keys, axis=0)
+
+    return host_module(rows.shape[1] // 2).OperatorValues(op, rows, rows[0]), rows
 
 
 def random_strings(rng, allowed, count, rows):
@@ -118,11 +109,9 @@ def test_tables_equal_terms_on_small_operators():
             ],
             axis=1,
         )
-        host = HostOperator(op, keys)
-        assert host.electrons == (num_alpha, num_beta)
-        worst, nonzero = compare_moves(
-            host, host.sorted_keys(), np.arange(norb), rng, 300
-        )
+        host, rows = operator_values(op, keys)
+        assert [int(w).bit_count() for w in rows[0]] == [num_alpha, num_beta]
+        worst, nonzero = compare_moves(host, rows, np.arange(norb), rng, 300)
         assert worst <= 1e-14
         assert min(nonzero) > 100
 
@@ -151,8 +140,7 @@ def test_diagonal_equals_the_subspace_hamiltonian(terms):
         ],
         axis=1,
     )
-    host = HostOperator(op, keys)
-    rows = host.sorted_keys()
+    host, rows = operator_values(op, keys)
     labels = []
     for alpha, beta in rows:
         bits = int(alpha) | (int(beta) << norb)
@@ -161,7 +149,7 @@ def test_diagonal_equals_the_subspace_hamiltonian(terms):
     matrix = csr.matrix if hasattr(csr, "matrix") else csr
     expected_diagonal = np.asarray(matrix.diagonal()).real
     np.testing.assert_allclose(
-        np.sort(host.diagonal()), np.sort(expected_diagonal), rtol=0, atol=1e-12
+        np.sort(host.diagonal_view()), np.sort(expected_diagonal), rtol=0, atol=1e-12
     )
 
 
@@ -173,8 +161,8 @@ def test_word_boundary_orbitals():
     op = random_operator(norb, 7, active)
     alpha = random_strings(rng, active, 4, 300) | random_strings(rng, rest, 3, 300)
     beta = random_strings(rng, active, 5, 300) | random_strings(rng, rest, 2, 300)
-    host = HostOperator(op, np.stack([alpha, beta], axis=1))
-    worst, nonzero = compare_moves(host, host.sorted_keys(), active, rng, 300)
+    host, rows = operator_values(op, np.stack([alpha, beta], axis=1))
+    worst, nonzero = compare_moves(host, rows, active, rng, 300)
     assert worst <= 1e-14
     assert min(nonzero) > 50
 
@@ -197,7 +185,7 @@ def test_projector_on_a_spectator_raises_with_the_group():
     with pytest.raises(
         ValueError, match=r"Operator group \d+ \(flips alpha \{0,1,2,3\}"
     ):
-        HostOperator(op, keys)
+        operator_values(op, keys)
 
 
 @pytest.mark.long
@@ -212,8 +200,8 @@ def test_tables_equal_terms_on_random_dense_operators(norb, num_alpha, num_beta)
         ],
         axis=1,
     )
-    host = HostOperator(op, keys)
-    worst, nonzero = compare_moves(host, host.sorted_keys(), np.arange(norb), rng, 1000)
+    host, rows = operator_values(op, keys)
+    worst, nonzero = compare_moves(host, rows, np.arange(norb), rng, 1000)
     assert worst <= 1e-14
     assert min(nonzero) > 500
 
@@ -234,9 +222,27 @@ def test_tables_equal_terms_on_fe4s4(fe4s4_operator, sample):
         text = np.array(handle.read().split(), dtype="U72")
     beta = np.array([int(s[:36], 2) for s in text], dtype=np.uint64)
     alpha = np.array([int(s[36:], 2) for s in text], dtype=np.uint64)
-    host = HostOperator(fe4s4_operator, np.stack([alpha, beta], axis=1))
-    assert host.electrons == (27, 27)
+    host, rows = operator_values(fe4s4_operator, np.stack([alpha, beta], axis=1))
+    assert [int(w).bit_count() for w in rows[0]] == [27, 27]
     rng = np.random.default_rng(10)
-    worst, nonzero = compare_moves(host, host.sorted_keys(), np.arange(36), rng, 1000)
+    worst, nonzero = compare_moves(host, rows, np.arange(36), rng, 1000)
     assert worst <= 1e-14
     assert min(nonzero) > 500
+
+
+def test_term_elements_equal_the_second_quantization_reference():
+    orbitals, keys = CASES["half_filled"]()
+    keys = np.unique(keys, axis=0)[:60]
+    terms = hermitian_terms(orbitals, 5, [0, 1, 2, orbitals - 2, orbitals - 1])
+    op = fq.FermionicOperator(2 * orbitals, terms).extended_jw_transformation()
+    host, rows = operator_values(op, keys)
+    count = len(rows)
+    matrix = np.stack([reference_matvec(terms, rows, np.eye(count)[k], orbitals) for k in range(count)], axis=1)
+    out = np.repeat(rows, count, axis=0)
+    source = np.tile(rows, (count, 1))
+    off_diagonal = matrix - np.diag(np.diag(matrix))
+    for got in (host.term_elements(out, source), host.table_elements(out, source)):
+        got = got.reshape(count, count)
+        np.testing.assert_allclose(got - np.diag(np.diag(got)), off_diagonal, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(host.diagonal_view(), np.diag(matrix), rtol=0, atol=1e-12)
+    assert np.count_nonzero(matrix) > count

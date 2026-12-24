@@ -26,8 +26,6 @@ from fulqrum.gpu.full_strs.host_words import host_module, key_rows
 from fulqrum.test.test_full_strs_coefficients import random_operator
 
 MASK = (1 << 64) - 1
-OLD_CLASS_SHIFT, OLD_FIRST_SHIFT, OLD_SECOND_SHIFT, OLD_ORBITAL_MASK = 61, 54, 47, 0x7F
-NEW_CLASS_SHIFT, NEW_FIRST_SHIFT, NEW_SECOND_SHIFT, NEW_ORBITAL_MASK = 61, 53, 45, 0xFF
 
 
 def to_words(values, words):
@@ -53,92 +51,13 @@ def random_sectors(rng, orbitals, electrons, count):
 def test_the_selector_returns_the_module_for_each_width():
     assert host_module(1) is host_w1
     assert host_module(2) is host_w2
-    assert (host_w1.KEY_WORDS, host_w1.ROW_WORDS, host_w1.RECORD_WORDS) == (1, 2, 3)
-    assert (host_w2.KEY_WORDS, host_w2.ROW_WORDS, host_w2.RECORD_WORDS) == (2, 4, 5)
+    assert (host_w1.KEY_WORDS, host_w1.ROW_WORDS) == (1, 2)
+    assert (host_w2.KEY_WORDS, host_w2.ROW_WORDS) == (2, 4)
     with pytest.raises(ValueError, match="one or two words per sector, got 3"):
         host_module(3)
 
 
-def decode(words, shifts, mask):
-    cls_shift, first_shift, second_shift = shifts
-    out = []
-    for word in (int(w) for w in words):
-        first = (word >> first_shift) & mask
-        second = (word >> second_shift) & mask
-        out.append(
-            (
-                word >> cls_shift,
-                -1 if first == mask else first,
-                -1 if second == mask else second,
-                word & ((1 << second_shift) - 1),
-            )
-        )
-    return out
-
-
-def pack(tuples, shifts, mask):
-    cls_shift, first_shift, second_shift = shifts
-    return [
-        (cls << cls_shift)
-        | ((mask if first < 0 else first) << first_shift)
-        | ((mask if second < 0 else second) << second_shift)
-        | row
-        for cls, first, second, row in tuples
-    ]
-
-
-@pytest.mark.parametrize(
-    "words, norb, window",
-    [(1, 10, range(10)), (1, 64, range(54, 64)), (2, 70, range(58, 70))],
-)
-def test_join_members_decode_to_the_same_tuples_in_either_layout(words, norb, window):
-    rng = random.Random(norb)
-    module = host_module(words)
-    orbitals = list(window)
-    keys = sort_unique(
-        wide_keys(
-            random_sectors(rng, orbitals, 3, 400),
-            random_sectors(rng, orbitals, 2, 400),
-            words,
-        )
-    )
-    records, _counts = module.emit_records(keys, 0, norb, 0, 0, 1, 0, 1)
-    headers, _hc, members, _mc = module.join_runs(
-        records, np.array([0, keys.shape[0]], np.int64)
-    )
-    members = members.reshape(-1)
-    assert members.size > 300
-    decoded = [tuple(int(v) for v in row) for row in module.decode_members(members)]
-    new = (NEW_CLASS_SHIFT, NEW_FIRST_SHIFT, NEW_SECOND_SHIFT)
-    old = (OLD_CLASS_SHIFT, OLD_FIRST_SHIFT, OLD_SECOND_SHIFT)
-    assert decoded == decode(members, new, NEW_ORBITAL_MASK)
-    assert pack(decoded, new, NEW_ORBITAL_MASK) == [int(m) for m in members]
-    if norb <= 127:
-        repacked = pack(decoded, old, OLD_ORBITAL_MASK)
-        assert decode(repacked, old, OLD_ORBITAL_MASK) == decoded
-    assert all(0 <= row < keys.shape[0] for _c, _p, _q, row in decoded)
-    assert all(-1 <= p < norb and -1 <= q < norb for _c, p, q, _r in decoded)
-    if words == 2:
-        assert any(p >= 64 or q >= 64 for _c, p, q, _r in decoded)
-        assert any(0 <= p < 64 or 0 <= q < 64 for _c, p, q, _r in decoded)
-    assert headers.shape[1] == module.RECORD_WORDS
-
-
-def test_a_member_word_holds_every_orbital_up_to_255_and_rows_below_2_45():
-    tuples = [
-        (cls, first, second, row)
-        for cls in range(5)
-        for first in (-1, 0, 63, 64, 127, 128, 254)
-        for second in (-1, 0, 64, 254)
-        for row in (0, 1, 2**45 - 1)
-    ]
-    words = np.array(pack(tuples, (61, 53, 45), 0xFF), np.uint64)
-    decoded = [tuple(int(v) for v in row) for row in host_w2.decode_members(words)]
-    assert decoded == tuples
-    assert [tuple(int(v) for v in r) for r in host_w1.decode_members(words)] == tuples
-
-
-def test_two_word_sort_order_matches_the_key_store():
+def test_two_word_sort_order_is_beta_then_alpha():
     rng = random.Random(63)
     orbitals = list(range(100))
     straddle = list(range(55, 75))
@@ -156,13 +75,19 @@ def test_two_word_sort_order_matches_the_key_store():
     rows = [(rng.choice(pool_a), rng.choice(pool_b)) for _ in range(10**5)]
     keys = wide_keys([a for a, _b in rows], [b for _a, b in rows], 2)
     ordered = sort_unique(keys)
-    layout = host_w2.HostLayout(keys, 100)
-    assert layout.num_rows == ordered.shape[0]
     expected = sorted(set(rows), key=lambda ab: (ab[1], ab[0]))
     assert [(from_words(r[:2]), from_words(r[2:])) for r in ordered] == expected
-    op = random_operator(100, 3, active=list(range(56, 72)))
-    store = host_w2.HostOperator(op, keys).sorted_keys()
-    np.testing.assert_array_equal(store, ordered)
+
+
+def operator_matrix(module, op, keys):
+    """Return the sorted unique rows of ``keys`` and the dense matrix of ``op`` on them, from ``OperatorValues``."""
+    rows = sort_unique(keys)
+    host = module.OperatorValues(op, rows, rows[0])
+    count = len(rows)
+    matrix = host.term_elements(np.repeat(rows, count, axis=0), np.tile(rows, (count, 1))).reshape(count, count)
+    np.fill_diagonal(matrix, host.diagonal_view())
+
+    return rows, matrix
 
 
 def padded_problem(norb, active, num_alpha, num_beta, count, seed):
@@ -185,10 +110,10 @@ def test_two_word_operator_equals_the_one_word_operator_on_the_active_orbitals(
     alpha, beta, wide_alpha, wide_beta = padded_problem(norb, active, 4, 3, 600, norb)
     small = len(active)
     narrow_op = random_operator(small, 11)
-    narrow = host_w1.HostOperator(narrow_op, wide_keys(alpha, beta, 1))
+    narrow_rows, narrow_matrix = operator_matrix(host_w1, narrow_op, wide_keys(alpha, beta, 1))
     wide_op = random_operator(norb, 11, active=active)
-    wide = host_w2.HostOperator(wide_op, wide_keys(wide_alpha, wide_beta, 2))
-    assert wide.num_rows == narrow.num_rows
+    wide_rows_keys, wide_matrix = operator_matrix(host_w2, wide_op, wide_keys(wide_alpha, wide_beta, 2))
+    assert len(wide_rows_keys) == len(narrow_rows)
     position = {a: i for i, a in enumerate(active)}
 
     def squeeze(value):
@@ -196,20 +121,17 @@ def test_two_word_operator_equals_the_one_word_operator_on_the_active_orbitals(
 
     wide_rows = [
         (squeeze(from_words(r[:2])), squeeze(from_words(r[2:])))
-        for r in wide.sorted_keys()
+        for r in wide_rows_keys
     ]
-    narrow_rows = [(int(r[0]), int(r[1])) for r in narrow.sorted_keys()]
-    index = {row: i for i, row in enumerate(narrow_rows)}
+    index = {(int(r[0]), int(r[1])): i for i, r in enumerate(narrow_rows)}
     order = np.array([index[row] for row in wide_rows])
-    x = np.random.default_rng(norb).normal(size=wide.num_rows)
+    x = np.random.default_rng(norb).normal(size=len(order))
     narrow_x = np.empty_like(x)
     narrow_x[order] = x
-    expected = narrow.matvec(narrow_x)[order]
-    got = wide.matvec(x)
+    expected = (narrow_matrix @ narrow_x)[order]
+    got = wide_matrix @ x
     assert np.max(np.abs(got - expected)) <= 1e-13 * np.max(np.abs(expected))
-    np.testing.assert_allclose(
-        wide.diagonal(), narrow.diagonal()[order], rtol=0, atol=1e-12
-    )
+    np.testing.assert_allclose(np.diag(wide_matrix), np.diag(narrow_matrix)[order], rtol=0, atol=1e-12)
 
 
 def wide_labels(keys, norb):
@@ -234,15 +156,14 @@ def test_two_word_operator_equals_the_core_subspace_hamiltonian():
     op = random_operator(norb, 21, active=active)
     alpha = [sum(1 << o for o in rng.sample(active, 4)) | (1 << 3) for _ in range(500)]
     beta = [sum(1 << o for o in rng.sample(active, 3)) for _ in range(500)]
-    host = host_w2.HostOperator(op, wide_keys(alpha, beta, 2))
-    keys = host.sorted_keys()
+    keys, matrix = operator_matrix(host_w2, op, wide_keys(alpha, beta, 2))
     reference = cpu_reference(op, keys, norb)
-    x = np.random.default_rng(2).normal(size=host.num_rows)
+    x = np.random.default_rng(2).normal(size=len(keys))
     expected = reference.matvec(x)
-    got = host.matvec(x)
+    got = matrix @ x
     assert np.max(np.abs(got - expected)) <= 1e-12 * np.max(np.abs(expected))
     np.testing.assert_allclose(
-        host.diagonal(),
+        np.diag(matrix),
         np.asarray(reference.diagonal_vector()).real,
         rtol=0,
         atol=1e-12,
@@ -272,13 +193,11 @@ def test_forced_two_words_give_the_same_operator(monkeypatch):
     alpha = random_sectors(rng, list(range(norb)), 5, 300)
     beta = random_sectors(rng, list(range(norb)), 4, 300)
     op = random_operator(norb, 13)
-    narrow = host_w1.HostOperator(op, wide_keys(alpha, beta, 1))
-    wide = host_w2.HostOperator(op, wide_keys(alpha, beta, 2))
-    np.testing.assert_array_equal(wide.sorted_keys()[:, [0, 2]], narrow.sorted_keys())
-    assert not wide.sorted_keys()[:, [1, 3]].any()
-    x = np.random.default_rng(1).normal(size=narrow.num_rows)
-    np.testing.assert_array_equal(wide.matvec(x), narrow.matvec(x))
-    np.testing.assert_array_equal(wide.diagonal(), narrow.diagonal())
+    narrow_rows, narrow_matrix = operator_matrix(host_w1, op, wide_keys(alpha, beta, 1))
+    wide_rows, wide_matrix = operator_matrix(host_w2, op, wide_keys(alpha, beta, 2))
+    np.testing.assert_array_equal(wide_rows[:, [0, 2]], narrow_rows)
+    assert not wide_rows[:, [1, 3]].any()
+    np.testing.assert_array_equal(wide_matrix, narrow_matrix)
 
 
 @pytest.mark.parametrize(

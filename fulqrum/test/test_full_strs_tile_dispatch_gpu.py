@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from fulqrum.gpu.distributed.local_comm import LocalComm, run_ranks
-from fulqrum.test.test_full_strs_gpu import requires_gpu
+from fulqrum.test.gpu_support import requires_gpu
 from fulqrum.test.test_full_strs_two_words import wide_keys
 
 pytestmark = pytest.mark.gpu
@@ -159,10 +159,10 @@ def test_a_product_missing_one_key_uses_the_general_engine():
 @requires_gpu
 def test_non_default_options_use_the_general_engine():
     op, keys = product_case(20, 9)
-    results = run(op, keys, 2, "auto", num_slices=2)
+    results = run(op, keys, 2, "auto", lines_blocks=2)
     assert all(r["engine"] == "general" for r in results)
     with pytest.raises(ValueError, match="no general-engine options"):
-        run(op, keys, 2, "tile", num_slices=2)
+        run(op, keys, 2, "tile", lines_blocks=2)
 
 
 @requires_gpu
@@ -186,3 +186,42 @@ def test_two_word_settings_the_tile_engine_refuses_use_the_general_engine(
     assert all(r["engine"] == "general" for r in results)
     with pytest.raises(ValueError, match=name):
         run(op, keys, 1, "tile")
+
+
+@requires_gpu
+@pytest.mark.parametrize("ranks", [1, 3])
+def test_the_tile_engine_serves_keys_and_the_diagonal_from_the_tile_object(ranks):
+    op, keys = product_case(20, 5)
+    parts = np.array_split(keys, ranks)
+
+    def compute(comm):
+        import cupy
+
+        from fulqrum.gpu.full_strs import FullStrsGPUHamiltonian
+
+        cupy.cuda.Device(0).use()
+        ham = FullStrsGPUHamiltonian(
+            op, parts[comm.Get_rank()], comm=comm, engine="tile"
+        )
+        assert ham.engine == "tile"
+        tile_diagonal = np.asarray(ham._tile.diag_local)
+        device = ham.diag_local_device
+        assert isinstance(device, cupy.ndarray) and device.shape == (ham.n_local,)
+
+        return (
+            ham.keys,
+            ham.diag_local,
+            cupy.asnumpy(device),
+            tile_diagonal,
+            ham.keys is not ham.keys,
+        )
+
+    results = run_ranks(LocalComm.create(ranks, timeout=600.0), compute)
+    for rank_keys, diagonal, device, tile_diagonal, fresh in results:
+        assert fresh
+        assert np.array_equal(diagonal, tile_diagonal)
+        # The GPU diagonal kernel and the host path round differently.
+        np.testing.assert_allclose(device, tile_diagonal, rtol=0, atol=1e-12)
+    got = np.concatenate([result[0] for result in results])
+    assert np.array_equal(np.unique(got, axis=0), np.unique(keys, axis=0))
+    assert len(got) == len(np.unique(keys, axis=0))
