@@ -97,6 +97,7 @@ cdef extern from "../src/base.hpp":
         void prepare_mutation() except +
         void copy_to(Subspace_t&) except +
         string half_string(int, size_t) except +
+        void copy_half_keys(int, size_t*, size_t) except +
         size_t half_word(int, size_t) except +
         size_t half_size(int) except +
 
@@ -125,7 +126,7 @@ cdef extern from "../src/base.hpp":
         FermionicOperator_t weight_sort() nogil
         FermionicOperator_t offdiag_structure_sort() nogil
         FermionicOperator_t& combine_repeat_terms(double)
-        QubitOperator_t& extended_jw_transformation() nogil
+        QubitOperator_t extended_jw_transformation() except + nogil
         vector[size_t] offdiag_structure_ptrs() nogil
 
 

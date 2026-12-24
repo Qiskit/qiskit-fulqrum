@@ -408,22 +408,19 @@ typedef struct FermionicOperator
         FermionicOperator out = FermionicOperator(this->width);
         static const std::vector<int> collapsed_values = {
             1, -1, 5, -1, -1, 2, -1, 6, -1, 5, -1, 1, 6, -1, 2, -1};
-        std::vector<FermionicTerm_t> temp_terms;
-        temp_terms.resize(this->size());
-#pragma omp parallel for schedule(dynamic) if(this->size() > 65536)
+        out.terms.resize(this->size());
+
+#pragma omp parallel for schedule(static) if(this->size() > 65536)
         for(std::size_t kk = 0; kk < terms.size(); kk++)
         {
-            deflate_term_indices(terms[kk], temp_terms[kk], collapsed_values);
+            deflate_term_indices(terms[kk], out.terms[kk], collapsed_values);
         }
-        out.terms.reserve(this->size());
-        for(std::size_t kk = 0; kk < terms.size(); kk++)
-        {
-            if(temp_terms[kk].coeff != 0.0)
-            {
-                out.terms.push_back(std::move(temp_terms[kk]));
-            }
-        }
-        out.terms.shrink_to_fit();
+
+        out.terms.erase(
+            std::remove_if(out.terms.begin(),
+                           out.terms.end(),
+                           [](const FermionicTerm_t& term) { return term.coeff == 0.0; }),
+            out.terms.end());
         out.combined = 1;
         return out;
     }
@@ -452,7 +449,7 @@ typedef struct FermionicOperator
         std::size_t kk;
         const std::size_t num_terms = fermi.size();
         out.terms.resize(num_terms);
-#pragma omp parallel for schedule(dynamic) if(num_terms > 1024)
+#pragma omp parallel for schedule(dynamic, 256) if(num_terms > 1024)
         for(kk = 0; kk < num_terms; kk++)
         {
             jw_term(fermi.terms[kk], out.terms[kk]);

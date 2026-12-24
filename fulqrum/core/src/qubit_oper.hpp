@@ -774,6 +774,52 @@ typedef struct QubitOperator
             out.push_back(t.real_phase);
         return out;
     }
+    // Two-pass parallel stable partition.
+    template <typename Predicate>
+    void copy_partition(Predicate select, QubitOperator& selected, QubitOperator* other) const
+    {
+        constexpr std::size_t block_size = 4096;
+        const std::size_t blocks = (terms.size() + block_size - 1) / block_size;
+        std::vector<std::size_t> offsets(blocks + 1);
+
+#pragma omp parallel for schedule(static) if(blocks > 16)
+        for(std::size_t block = 0; block < blocks; ++block)
+        {
+            const auto begin = block * block_size;
+            const auto end = std::min(begin + block_size, terms.size());
+            offsets[block + 1] = std::count_if(terms.begin() + begin, terms.begin() + end, select);
+        }
+
+        std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+        selected.terms.resize(offsets.back());
+
+        if(other)
+        {
+            other->terms.resize(terms.size() - offsets.back());
+        }
+
+#pragma omp parallel for schedule(static) if(blocks > 16)
+        for(std::size_t block = 0; block < blocks; ++block)
+        {
+            const auto begin = block * block_size;
+            const auto end = std::min(begin + block_size, terms.size());
+            auto target = offsets[block];
+            auto alternate = begin - target;
+
+            for(auto index = begin; index < end; ++index)
+            {
+                if(select(terms[index]))
+                {
+                    selected.terms[target++] = terms[index];
+                }
+                else if(other)
+                {
+                    other->terms[alternate++] = terms[index];
+                }
+            }
+        }
+    }
+
     /**
      * Split operator into diagonal and off-diagonal components
      * 
@@ -783,16 +829,10 @@ typedef struct QubitOperator
     {
         QubitOperator diag = QubitOperator(this->width);
         QubitOperator off = QubitOperator(this->width);
-        for(auto term : this->terms)
-        {
-            if(!term.offdiag_weight)
-                diag.terms.push_back(term);
-            else
-                off.terms.push_back(term);
-        }
+        copy_partition([](const OperatorTerm_t& term) { return !term.offdiag_weight; }, diag, &off);
         off.type = this->type;
         diag.type = this->type;
-        return {diag, off};
+        return {std::move(diag), std::move(off)};
     }
     /**Constant energy of operator
     * 
@@ -816,13 +856,8 @@ typedef struct QubitOperator
     QubitOperator remove_constant_terms()
     {
         QubitOperator out = QubitOperator(this->width);
-        for(std::size_t kk = 0; kk < this->size(); kk++)
-        {
-            if(terms[kk].indices.size())
-            {
-                out.terms.push_back(terms[kk]);
-            }
-        }
+        copy_partition(
+            [](const OperatorTerm_t& term) { return !term.indices.empty(); }, out, nullptr);
         out.type = this->type;
         return out;
     }

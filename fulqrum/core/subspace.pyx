@@ -12,7 +12,7 @@
 # cython: c_string_type=unicode, c_string_encoding=UTF-8
 from libcpp.string cimport string
 from libcpp.vector cimport vector
-from libcpp.algorithm cimport sort as stdsort
+from libcpp.algorithm cimport is_sorted, sort as stdsort
 from libcpp cimport bool
 from libc.math cimport abs
 
@@ -162,10 +162,19 @@ cdef class Subspace():
             self.subspace.initialize_full(full_strs)
         elif len(subspace_strs) == 2:
             alpha = subspace_strs[0]
-            beta = subspace_strs[1]
-            stdsort(alpha.begin(), alpha.end())
-            stdsort(beta.begin(), beta.end())
-            self.subspace.initialize_product(alpha, beta)
+
+            if not is_sorted(alpha.begin(), alpha.end()):
+                stdsort(alpha.begin(), alpha.end())
+
+            if subspace_strs[0] is subspace_strs[1]:
+                self.subspace.initialize_product(alpha, alpha)
+            else:
+                beta = subspace_strs[1]
+
+                if not is_sorted(beta.begin(), beta.end()):
+                    stdsort(beta.begin(), beta.end())
+
+                self.subspace.initialize_product(alpha, beta)
         else:
             raise ValueError("bitstrings are wrongly formatted")
 
@@ -396,7 +405,10 @@ cdef class Subspace():
         return self._alpha_beta_words(2)
 
     def _alpha_beta_words(self, max_words):
-        from ..gpu.common.wide import pack_strings
+        """Pack alpha and beta half-strings into contiguous uint64 word arrays."""
+        cdef np.uint64_t[::1] mv
+        cdef size_t count, words
+        cdef int sector
 
         if not self.subspace.product:
             raise FulqrumError("to_alpha_beta_arrays() requires a half-string Subspace")
@@ -405,8 +417,29 @@ cdef class Subspace():
         limit = 64 * int(max_words)
         if alpha_width > limit or beta_width > limit:
             raise FulqrumError(f"Each GPU half must have at most {limit} qubits")
-        return (pack_strings(self.alpha_strs, alpha_width),
-                pack_strings(self.beta_strs, beta_width))
+
+        if sizeof(size_t) != 8:
+            from ..gpu.common.wide import pack_strings
+
+            return (
+                pack_strings(self.alpha_strs, alpha_width),
+                pack_strings(self.beta_strs, beta_width),
+            )
+
+        arrays = []
+
+        for sector in range(2):
+            count = self.subspace.half_size(sector)
+            words = ((beta_width if sector else alpha_width) + 63) // 64
+            packed = np.empty(count * words, dtype=np.uint64)
+            mv = packed
+
+            if count * words:
+                self.subspace.copy_half_keys(sector, <size_t*>&mv[0], count * words)
+
+            arrays.append(packed if words == 1 else packed.reshape(count, words))
+
+        return tuple(arrays)
 
     def _storage_state(self):
         return {"map_materialized": self.subspace.map_materialized,

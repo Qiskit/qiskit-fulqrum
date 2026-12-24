@@ -15,6 +15,7 @@ cimport cython
 from libcpp.vector cimport vector
 from libcpp.string cimport string
 from libcpp.pair cimport pair
+from libcpp.utility cimport move
 
 from collections.abc import Iterable
 import numbers
@@ -471,7 +472,7 @@ cdef class FermionicOperator():
         """
         st = time.perf_counter()
         cdef QubitOperator out = QubitOperator(self.width)
-        out.oper = self.oper.extended_jw_transformation()
+        out.oper = move(self.oper.extended_jw_transformation())
         ft = time.perf_counter()
         logger.info("Extended JW time: %s ms", round((ft - st) * 1000, 3))
         return out

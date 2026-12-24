@@ -915,10 +915,26 @@ cdef class FulqrumSpMV():
             alpha_words.reshape(-1, words[0])[a0:a1], num_alpha_qubits)
         z_beta = 1.0 - 2.0 * _occupation_bits(
             beta_words.reshape(-1, words[1]), self.width - num_alpha_qubits)
-        out = np.zeros((z_beta.shape[0], z_alpha.shape[0]), dtype=np.float64)
+        out = np.empty((z_beta.shape[0], z_alpha.shape[0]), dtype=np.float64)
         np.matmul(z_beta, pieces.T @ z_alpha.T, out=out)
-        out += diag_beta[:, None]
-        out += diag_alpha[None, :]
+
+        cdef double[:, ::1] values = out
+        cdef const double[::1] alpha = diag_alpha
+        cdef const double[::1] beta = diag_beta
+        cdef Py_ssize_t row, column
+
+        with cython.boundscheck(False), cython.wraparound(False):
+            for row in prange(
+                values.shape[0],
+                nogil=True,
+                schedule="static",
+                use_threads_if=values.shape[0] * values.shape[1] >= 262144,
+            ):
+                for column in range(values.shape[1]):
+                    values[row, column] = (
+                        (values[row, column] + beta[row]) + alpha[column]
+                    )
+
         return out.ravel()
 
     def diag_separable_pieces(self,

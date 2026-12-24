@@ -31,12 +31,12 @@ inline std::size_t _flat_index4d(width_t i, width_t j, width_t k, width_t l, wid
 }
 
 template <typename T>
-inline FermionicOperator& pyscf_integrals_to_fermionic(T* __restrict fobi,
-                                                       T* __restrict ftbi,
-                                                       unsigned int ob_arr_len,
-                                                       unsigned int tb_arr_len,
-                                                       std::complex<double> constant = 0,
-                                                       double EQ_TOLERANCE = 1e-12)
+inline FermionicOperator pyscf_integrals_to_fermionic(T* __restrict fobi,
+                                                      T* __restrict ftbi,
+                                                      unsigned int ob_arr_len,
+                                                      unsigned int tb_arr_len,
+                                                      std::complex<double> constant = 0,
+                                                      double EQ_TOLERANCE = 1e-12)
 {
     width_t half_num_qubits = std::sqrt(ob_arr_len);
     width_t num_qubits = 2 * half_num_qubits;
@@ -51,25 +51,20 @@ inline FermionicOperator& pyscf_integrals_to_fermionic(T* __restrict fobi,
     static const std::string tb_str = "++--"; // Two-body operator string (normal ordered)
 
     std::vector<width_t> qubit_mapping(num_qubits);
-    width_t p, kk;
 
-    for(kk = 0; kk < num_qubits; kk++)
+    for(width_t kk = 0; kk < num_qubits; kk++)
     {
         qubit_mapping[kk] = ((!(kk % 2)) * kk / 2) + ((kk % 2) * (kk / 2 + half_num_qubits));
     }
 
-    FermionicOperator* fop = new FermionicOperator(num_qubits);
-    if(std::abs(constant) > EQ_TOLERANCE)
-    {
-        fop->terms.emplace_back(constant);
-    }
+    FermionicOperator fop(num_qubits);
     std::vector<std::vector<FermionicTerm>> temp_terms;
     temp_terms.resize(half_num_qubits);
 
 #pragma omp parallel for schedule(dynamic) if(half_num_qubits > 8)
-    for(p = 0; p < half_num_qubits; p++)
+    for(width_t p = 0; p < half_num_qubits; p++)
     {
-        width_t q, r, s, ii, jj, ll;
+        width_t q, r, s, ii, jj, kk, ll;
         bool do0, do1, do2, do3;
         std::complex<double> valob, val01, val23;
         for(q = 0; q < half_num_qubits; q++)
@@ -199,13 +194,28 @@ inline FermionicOperator& pyscf_integrals_to_fermionic(T* __restrict fobi,
             } // end r-loop
         } // end q-loop
     } // end p-loop
+    const bool has_constant = std::abs(constant) > EQ_TOLERANCE;
+    std::size_t total = has_constant;
+
+    for(const auto& item : temp_terms)
+    {
+        total += item.size();
+    }
+
+    fop.terms.reserve(total);
+
+    if(has_constant)
+    {
+        fop.terms.emplace_back(constant);
+    }
+
     for(auto& item : temp_terms)
     {
-        fop->terms.insert(fop->terms.end(),
-                          std::make_move_iterator(item.begin()),
-                          std::make_move_iterator(item.end()));
+        fop.terms.insert(fop.terms.end(),
+                         std::make_move_iterator(item.begin()),
+                         std::make_move_iterator(item.end()));
     }
-    fop->terms.shrink_to_fit();
-    fop->unique_terms = 1; // all the terms are unique by construction
-    return *fop;
+
+    fop.unique_terms = 1; // all the terms are unique by construction
+    return fop;
 }

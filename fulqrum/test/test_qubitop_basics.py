@@ -128,10 +128,36 @@ def test_operator_diagonal_splitting():
 
     for kk, oper in enumerate(diag_ops):
         op += QubitOperator(N, [(oper, 0, 1 / (N + kk))])
+
     diag, off_diag = op.split_diagonal()
 
     assert diag.size() == 4
     assert off_diag.size() == 2
+
+
+def test_block_partition_preserves_term_order_and_input():
+    """Splitting diagonal/off-diagonal and removing constant terms preserve term order, operator type, and original input."""
+    coefficients = np.arange(1, 70004)
+    op = QubitOperator(
+        2, [("IXZ"[int(value % 3)], 0, int(value)) for value in coefficients]
+    )
+    op.set_type(2)
+
+    diagonal, off = op.split_diagonal()
+    trimmed, constant = op.remove_constant_terms()
+
+    assert constant == coefficients[coefficients % 3 == 0].sum()
+    assert diagonal.type == off.type == trimmed.type == 2
+    np.testing.assert_array_equal(
+        diagonal.coefficients(), coefficients[coefficients % 3 != 1]
+    )
+    np.testing.assert_array_equal(
+        off.coefficients(), coefficients[coefficients % 3 == 1]
+    )
+    np.testing.assert_array_equal(
+        trimmed.coefficients(), coefficients[coefficients % 3 != 0]
+    )
+    np.testing.assert_array_equal(op.coefficients(), coefficients)
 
 
 def test_operator_identity_removal():
@@ -213,7 +239,7 @@ def test_proj_indices4():
 def test_is_real():
     """Is real is true for small imag <= 1e-12"""
     op = fq.QubitOperator.from_label("II++")
-    op = (1 + 1e-14j) * fq.QubitOperator.from_label("II--")
+    op += (1 + 1e-14j) * fq.QubitOperator.from_label("II--")
     op.set_type(2)
     assert op.is_real()
 
@@ -221,7 +247,7 @@ def test_is_real():
 def test_is_real2():
     """Is real is false for imag > 1e-12"""
     op = fq.QubitOperator.from_label("II++")
-    op = (1 + 1e-11j) * fq.QubitOperator.from_label("II--")
+    op += (1 + 1e-11j) * fq.QubitOperator.from_label("II--")
     op.set_type(2)
     assert not op.is_real()
 
@@ -229,7 +255,7 @@ def test_is_real2():
 def test_is_real3():
     """Is real is false Pauli-based operators"""
     op = fq.QubitOperator.from_label("IIXX")
-    op = (1 + 1e-11j) * fq.QubitOperator.from_label("IIYY")
+    op += (1 + 1e-11j) * fq.QubitOperator.from_label("IIYY")
     assert not op.is_real()
 
 

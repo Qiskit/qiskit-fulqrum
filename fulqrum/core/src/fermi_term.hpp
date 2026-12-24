@@ -195,12 +195,28 @@ inline void jw_term(const FermionicTerm_t& fermi_term, OperatorTerm_t& qubit_ter
     int phase = 1;
     qubit_term.coeff = fermi_term.coeff;
 
-    // Reserve for case where all elements plus Z-fill between them
-    if(num_elems > 0)
+    // Pre-compute exact output length (original operators plus Z-string sites)
+    // to avoid vector reallocations while appending.
+    std::size_t length = num_elems;
+    bool fill = false;
+
+    for(int pos = num_elems - 1; pos > 0; --pos)
     {
-        qubit_term.indices.reserve(fermi_term.indices[0] + 1);
-        qubit_term.values.reserve(fermi_term.indices[0] + 1);
+        fill ^= fermi_term.values[pos] > 4;
+
+        if(fill)
+        {
+            length += fermi_term.indices[pos] - fermi_term.indices[pos - 1] - 1;
+        }
     }
+
+    if(num_elems == 1 && fermi_term.values[0] > 4)
+    {
+        length += fermi_term.indices[0];
+    }
+
+    qubit_term.indices.reserve(length);
+    qubit_term.values.reserve(length);
 
     // Start with do_z = 0 since nothing has been done yet
     int do_z = 0;

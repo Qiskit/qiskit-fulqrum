@@ -114,7 +114,11 @@ typedef struct Subspace
         if(alpha.empty() || beta.empty())
             throw std::invalid_argument("Half-string lists must be nonempty.");
         validate_strings(alpha, alpha[0].size());
-        validate_strings(beta, beta[0].size());
+
+        if(&alpha != &beta)
+        {
+            validate_strings(beta, beta[0].size());
+        }
         const std::size_t width = alpha[0].size() + beta[0].size();
         if(width > MAX_WIDTH)
             throw std::invalid_argument("Subspace width must be <= 65535.");
@@ -127,12 +131,37 @@ typedef struct Subspace
         {
             const auto& strings = sector == 0 ? alpha : beta;
             const std::size_t words = words_for_width(strings[0].size());
-            half_keys[sector].resize(checked_product(strings.size(), words));
-            for(std::size_t i = 0; i < strings.size(); i++)
+            if(sector == 1 && &alpha == &beta)
             {
-                KeyBitset key(strings[i]);
-                std::copy(
-                    key.m_bits.begin(), key.m_bits.end(), half_keys[sector].begin() + i * words);
+                half_keys[sector] = half_keys[0];
+            }
+            else
+            {
+                half_keys[sector].resize(checked_product(strings.size(), words));
+
+                // Direct bitstring-to-KeyWord packing instead of per-string
+                // KeyBitset construction. Direct word packing eliminates
+                // per-string heap allocations and parallelizes across CPU
+                // threads for large half-string sets (>65k strings).
+#pragma omp parallel for schedule(static) if(strings.size() > 65536)
+                for(std::size_t index = 0; index < strings.size(); ++index)
+                {
+                    const auto& text = strings[index];
+
+                    for(std::size_t word = 0; word < words; ++word)
+                    {
+                        const auto end = text.size() - word * KEY_WORD_BITS;
+                        const auto begin = end > KEY_WORD_BITS ? end - KEY_WORD_BITS : 0;
+                        KeyWord value = 0;
+
+                        for(auto bit = begin; bit < end; ++bit)
+                        {
+                            value = (value << 1) | KeyWord(text[bit] - '0');
+                        }
+
+                        half_keys[sector][index * words + word] = value;
+                    }
+                }
             }
             half_positions[sector].build(half_keys[sector].data(), strings.size(), words);
         }
@@ -276,6 +305,18 @@ typedef struct Subspace
         std::string text;
         boost::to_string(bits, text);
         return text;
+    }
+
+    void copy_half_keys(int sector, KeyWord* output, std::size_t count) const
+    {
+        const auto& keys = half_keys.at(sector);
+
+        if(!product || count != keys.size())
+        {
+            throw std::invalid_argument("Incorrect product key array size.");
+        }
+
+        std::copy(keys.begin(), keys.end(), output);
     }
 
     KeyWord half_word(int sector, std::size_t index) const
