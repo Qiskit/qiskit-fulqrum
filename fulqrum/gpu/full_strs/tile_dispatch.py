@@ -17,8 +17,9 @@ import logging
 
 import numpy as np
 
-from ..common.wide import unique_w, unpack_ints
+from ..common.wide import sort_unique_1d, unique_w, unpack_ints
 from ..distributed.rank_agreement import run_on_every_rank
+from .host_words import host_module
 
 logger = logging.getLogger(__name__)
 
@@ -34,23 +35,40 @@ def halves(keys, words):
     return np.ascontiguousarray(alpha), np.ascontiguousarray(beta)
 
 
-def _union(comm, strings):
-
+def union_strings(comm, strings):
+    """Collectively return the sorted unique strings across all ranks."""
     gathered = comm.allgather(strings)
     joined = np.concatenate(gathered) if gathered else strings[:0]
     return unique_w(joined)[0]
 
 
+def may_be_product(comm, keys, words):
+    """Return False if total keys are fewer than ``n_alpha * n_beta`` (cannot be a full product)."""
+    module = host_module(words)
+
+    def strings():
+        rows = np.ascontiguousarray(keys, dtype=np.uint64)
+        found = [module.unique_strings(rows, spin) for spin in (0, 1)]
+        return [half[:, 0] if words == 1 else half for half in found]
+
+    alpha, beta = run_on_every_rank(comm, "unique strings", strings)
+    num_rows = sum(comm.allgather(len(keys)))
+    return len(union_strings(comm, alpha)) * len(union_strings(comm, beta)) <= num_rows
+
+
 def product_halves(comm, block, words):
 
-    alpha, beta = (unique_w(half)[0] for half in halves(block.keys, words))
+    alpha, beta = (
+        sort_unique_1d(half) if words == 1 else unique_w(half)[0]
+        for half in halves(block.keys, words)
+    )
     counts = comm.allgather((len(alpha), len(beta)))
     rows = int(block.num_rows)
     most_a, most_b = (max(c[k] for c in counts) for k in range(2))
     total_a, total_b = (sum(c[k] for c in counts) for k in range(2))
     if most_a * most_b > rows or total_a * total_b < rows:
         return None
-    alpha, beta = _union(comm, alpha), _union(comm, beta)
+    alpha, beta = union_strings(comm, alpha), union_strings(comm, beta)
     if len(alpha) * len(beta) != rows:
         return None
     return alpha, beta

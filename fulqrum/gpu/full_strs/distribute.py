@@ -234,9 +234,8 @@ def _check_agreement(reports, size):
     return None
 
 
-def distribute_keys(comm, keys, num_orbitals):
-
-    size = comm.Get_size()
+def check_keys(comm, keys, num_orbitals):
+    """Validate ``keys`` across all ranks and return this rank's keys as contiguous uint64."""
     keys = np.asarray(keys)
     error = None
     if keys.ndim != 2:
@@ -248,10 +247,16 @@ def distribute_keys(comm, keys, num_orbitals):
     error, electrons = _check_local(keys, int(num_orbitals))
     raise_on_every_rank(comm, error, what="key distribution")
     reports = comm.allgather((int(keys.shape[1]), int(num_orbitals), electrons))
-    error = _check_agreement(reports, size)
+    error = _check_agreement(reports, comm.Get_size())
     if error is not None:
         raise ValueError(f"key distribution failed: {error}")
-    local = sort_unique(keys)
+    return keys
+
+
+def distribute_keys(comm, keys, num_orbitals):
+
+    size = comm.Get_size()
+    local = sort_unique(check_keys(comm, keys, num_orbitals))
     splitters = _splitters(comm, local)
     columns = np.ascontiguousarray(sort_columns(local))
     bounds = [lower_bound(columns, splitter) for splitter in splitters]

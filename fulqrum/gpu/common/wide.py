@@ -258,6 +258,14 @@ def orbital_bits_w(orbitals, words):
     return out
 
 
+def sort_unique_1d(values):
+    """Return the sorted unique values of a 1-D array. Much faster than ``np.unique``."""
+    values = np.sort(values)
+    keep = np.ones(values.size, dtype=bool)
+    np.not_equal(values[1:], values[:-1], out=keep[1:])
+    return values if keep.all() else values[keep]
+
+
 def unique_w(strings, xp=np, return_counts=False):
 
     if strings.ndim == 1:
