@@ -30,59 +30,38 @@ cdef extern from "../kernels/full_strs/params.hpp":
         int32_t num_orbitals
         int32_t key_words
 
-    cdef struct FsTables:
-        const double* single_value
-        const double* single_delta
-        const double* single_reference
-        const double* double_value
-        const double* mixed_value
-        const uint64_t* reference
-        int64_t num_pairs
-        int64_t num_quads
-        int32_t num_orbitals
-        int32_t reserved
-
     cdef struct FsVectors:
         const double* x
         double* y
         const double* diagonal
         int64_t num_rows
 
-    cdef struct FsGroups:
+    cdef struct FsDiagonalLines:
+        const double* x
+        double* y
+        const uint64_t* const* alpha_lines
+        const uint64_t* alpha_strings
+        const uint64_t* beta_strings
+        const double* alpha_energy
+        const double* beta_energy
+        const double* pair
+        int64_t num_lines
+        int32_t num_orbitals
+        int32_t string_words
+
+    cdef struct FsCliques:
         const uint32_t* members
         const int32_t* offsets
         double* partials
         double* y
-        int64_t first_group
-        int64_t num_groups
+        int64_t first_clique
+        int64_t num_cliques
         int32_t cls
         int32_t bucket
         uint32_t output_begin
         uint32_t output_end
         uint32_t source_begin
         uint32_t source_end
-
-    cdef struct FsReduce:
-        int32_t* rows
-        int32_t* rows_alt
-        double* values
-        double* values_alt
-        void* scratch
-        double* y
-        int64_t num_entries
-        uint64_t scratch_bytes
-        int32_t end_bit
-        int32_t row_begin
-        int32_t row_end
-        int32_t reserved
-
-    cdef struct FsRuns:
-        const int32_t* perm
-        const int32_t* run_rows
-        const int32_t* run_starts
-        const double* values
-        double* y
-        int64_t num_runs
 
     cdef struct FsRdm:
         double* gamma_alpha
@@ -101,9 +80,8 @@ cdef extern from "../kernels/full_strs/params.hpp":
         int32_t row
         uint32_t orbitals
 
-    cdef struct FsKeyBatch:
-        const int64_t* alpha_start
-        const uint32_t* alpha_words
+    cdef struct FsParentBatch:
+        const uint64_t* const* alpha_lines
         const int64_t* beta_start
         const uint64_t* beta_words
         const int32_t* string_start
@@ -114,8 +92,8 @@ cdef extern from "../kernels/full_strs/params.hpp":
         const int32_t* beta_string_start
         const int32_t* beta_strings
         const uint16_t* beta_orbitals
-        const int32_t* beta_keys
-        int32_t* word_key
+        const int32_t* beta_parents
+        int32_t* word_parent
         int32_t* block_string
         uint64_t* seen
         uint64_t* shared
@@ -125,29 +103,35 @@ cdef extern from "../kernels/full_strs/params.hpp":
         void* masks
         int32_t* found
         int32_t* found_size
-        int32_t* groups
+        int32_t* cliques
         void* scan_scratch
         int32_t* offsets
         FsMember* members
         int32_t* counters
-        uint64_t* key_groups
-        uint64_t* key_members
+        uint64_t* parent_cliques
+        uint64_t* parent_members
+        uint64_t* parent_pairs
         uint64_t scan_scratch_bytes
-        int64_t first_key
-        int64_t num_keys
+        int64_t first_parent
+        int64_t num_parents
         int64_t num_cells
         int64_t num_words
         int64_t max_shared
-        int64_t num_groups
+        int64_t num_cliques
+        const double* x_remote
+        double* y_remote
+        int64_t split_row
         int32_t cls
-        int32_t keys_per_beta
-        int32_t wide_masks
+        int32_t parents_per_beta
+        int32_t mask_bits
         int32_t wide_orbitals
+        int32_t write_warp
 
     cdef struct FsPairTables:
         const double* singles
         const double* doubles
         const double* mixed
+        int64_t doubles_beta_offset
         const uint64_t* alpha_strings
         const uint64_t* beta_strings
         uint64_t alpha_reference[2]
@@ -159,57 +143,67 @@ cdef extern from "../kernels/full_strs/params.hpp":
 
     cdef enum FsParamStruct:
         kFsKeys
-        kFsTables
         kFsVectors
-        kFsGroups
-        kFsReduce
-        kFsRuns
+        kFsCliques
         kFsRdm
-        kFsKeyBatch
+        kFsParentBatch
         kFsPairTables
+        kFsDiagonalLines
         kFsParamStructCount
+
+
+cdef extern from "src/clique_class.hpp" namespace "fq::full_strs":
+    cdef enum CliqueClass:
+        kAlphaSingle
+        kAlphaDouble
+        kBetaSingle
+        kBetaDouble
+        kMixed
+        kNumClasses
 
 
 cdef extern from "../kernels/full_strs/launch.hpp":
     int fs_launch_diagonal(const FsVectors* vectors, void* stream) nogil
-    int fs_launch_groups_uniform(const FsKeys* keys, const FsTables* tables, const FsGroups* groups, const double* x,
-                                 void* stream) nogil
-    int fs_launch_groups_binned(const FsKeys* keys, const FsTables* tables, const FsGroups* groups, const double* x,
-                                void* stream) nogil
-    size_t fs_reduce_scratch_bytes(int64_t num_entries, int end_bit)
-    int fs_launch_reduce(const FsReduce* reduce, void* stream) nogil
-    size_t fs_reduce_plan_scratch_bytes(int64_t num_entries, int end_bit)
-    int fs_build_reduce_plan(int32_t* rows, int32_t* rows_alt, int32_t* positions, int32_t* positions_alt, void* scratch,
-                             size_t scratch_bytes, int64_t num_entries, int end_bit, int32_t* sorted_positions,
-                             int32_t* run_rows, int32_t* run_counts, int32_t* num_runs, void* stream) nogil
-    int fs_launch_gather_runs(const FsRuns* runs, void* stream) nogil
-    int fs_find_groups(const FsKeyBatch* batch, void* stream) nogil
-    int fs_write_groups(const FsKeyBatch* batch, void* stream) nogil
-    int fs_multiply_groups(const FsKeyBatch* batch, const FsPairTables* tables, const int32_t* bucket_sizes,
+    int fs_launch_diagonal_lines(const FsDiagonalLines* lines, void* stream) nogil
+    int fs_launch_string_energies(const uint64_t* strings, int64_t num_strings, int num_words, int shift,
+                                  int num_orbitals, const double* single, const double* pair, double constant,
+                                  double* out, void* stream) nogil
+    int fs_find_cliques(const FsParentBatch* batch, void* stream) nogil
+    int fs_write_cliques(const FsParentBatch* batch, void* stream) nogil
+    int fs_write_members(const FsParentBatch* batch, void* stream) nogil
+    int fs_multiply_cliques(const FsParentBatch* batch, const FsPairTables* tables, const int32_t* bucket_sizes,
                            const double* x, double* y, void* stream) nogil
-    size_t fs_group_offsets_scratch_bytes(int64_t num_groups)
-    int fs_launch_group_offsets(const uint16_t* sizes, int64_t num_groups, int32_t* offsets, void* scratch,
-                                size_t scratch_bytes, void* stream) nogil
-    int fs_launch_rdm_groups(const FsKeys* keys, const FsGroups* groups, const FsRdm* out, const double* x,
+    size_t fs_clique_offsets_scratch_bytes(int64_t num_cliques)
+    int fs_launch_rdm_cliques(const FsKeys* keys, const FsCliques* cliques, const FsRdm* out, const double* x,
                              void* stream) nogil
     int fs_launch_pair_occupation(const FsKeys* keys, const double* x, double* occupation, int sectors,
                                   int num_orbitals, void* stream) nogil
     size_t fs_param_struct_size(int which)
+    size_t fs_pair_tables_abi()
+    size_t fs_mask_size(int mask_bits)
     const char* fs_error_name(int status)
+
+
+CLASS_IDS = {
+    "ALPHA_SINGLE": kAlphaSingle,
+    "ALPHA_DOUBLE": kAlphaDouble,
+    "BETA_SINGLE": kBetaSingle,
+    "BETA_DOUBLE": kBetaDouble,
+    "MIXED": kMixed,
+}
+MASK_BYTES = {bits: fs_mask_size(bits) for bits in (32, 64, 128)}
 
 
 def _check_struct_sizes():
 
     sizes = {
         kFsKeys: sizeof(FsKeys),
-        kFsTables: sizeof(FsTables),
         kFsVectors: sizeof(FsVectors),
-        kFsGroups: sizeof(FsGroups),
-        kFsReduce: sizeof(FsReduce),
-        kFsRuns: sizeof(FsRuns),
+        kFsCliques: sizeof(FsCliques),
         kFsRdm: sizeof(FsRdm),
-        kFsKeyBatch: sizeof(FsKeyBatch),
+        kFsParentBatch: sizeof(FsParentBatch),
         kFsPairTables: sizeof(FsPairTables),
+        kFsDiagonalLines: sizeof(FsDiagonalLines),
     }
     for which, size in sizes.items():
         if fs_param_struct_size(which) != size:
@@ -220,6 +214,12 @@ def _check_struct_sizes():
 
 
 _check_struct_sizes()
+
+cdef FsPairTables _layout_probe
+if fs_pair_tables_abi() != <size_t>(<char*>&_layout_probe.doubles_beta_offset - <char*>&_layout_probe):
+    raise RuntimeError(
+        "libfull_strs_cuda.so reads the pair tables with another layout than this module; rebuild the GPU module"
+    )
 
 
 def _launch_error(str what, int status):
@@ -243,105 +243,54 @@ def launch_diagonal(uintptr_t x, uintptr_t y, uintptr_t diagonal, int64_t num_ro
         raise _launch_error("full-string diagonal launch", status)
 
 
-def group_offsets_scratch_bytes(int64_t num_groups):
+def launch_string_energies(uintptr_t strings, int64_t num_strings, int num_words, int shift, int num_orbitals,
+                           uintptr_t single, uintptr_t pair, double constant, uintptr_t out, uintptr_t stream=0):
+    """Write the energy of each string of one spin to ``out``; ``shift`` is 0 for alpha and the orbital count for beta."""
 
-    return fs_group_offsets_scratch_bytes(num_groups)
-
-
-def launch_group_offsets(uintptr_t sizes, int64_t num_groups, uintptr_t offsets, uintptr_t scratch,
-                         size_t scratch_bytes, uintptr_t stream=0):
-
-
-    if not 0 <= num_groups < 2**31:
-        raise ValueError(f"num_groups must be in [0, 2^31); got {num_groups}")
     cdef int status
     with nogil:
-        status = fs_launch_group_offsets(<const uint16_t*>sizes, num_groups, <int32_t*>offsets, <void*>scratch,
-                                         scratch_bytes, <void*>stream)
+        status = fs_launch_string_energies(<const uint64_t*>strings, num_strings, num_words, shift, num_orbitals,
+                                           <const double*>single, <const double*>pair, constant, <double*>out,
+                                           <void*>stream)
     if status != 0:
-        raise _launch_error("full-string group offsets", status)
+        raise _launch_error("full-string energy launch", status)
 
 
-cdef FsTables _tables(dict tables) except *:
+def launch_diagonal_lines(uintptr_t x, uintptr_t y, uintptr_t alpha_lines, uintptr_t alpha_strings,
+                          uintptr_t beta_strings, uintptr_t alpha_energy, uintptr_t beta_energy, uintptr_t pair,
+                          int64_t num_lines, int num_orbitals, int string_words, uintptr_t stream=0):
+    """Set ``y = diag * x`` over the alpha-line layout from the energies of the strings and the pair energies."""
 
-
-    cdef FsTables out
-    memset(&out, 0, sizeof(out))
-    out.single_value = <const double*><uintptr_t>tables["single_value"]
-    out.single_delta = <const double*><uintptr_t>tables["single_delta"]
-    out.single_reference = <const double*><uintptr_t>tables["single_reference"]
-    out.double_value = <const double*><uintptr_t>tables["double_value"]
-    out.mixed_value = <const double*><uintptr_t>tables["mixed_value"]
-    out.reference = <const uint64_t*><uintptr_t>tables["reference"]
-    out.num_pairs = tables["num_pairs"]
-    out.num_quads = tables["num_quads"]
-    out.num_orbitals = tables["num_orbitals"]
-    return out
-
-
-def launch_groups_uniform(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, dict tables, uintptr_t members,
-                          uintptr_t offsets, uintptr_t partials, int64_t first_group, int64_t num_groups, int cls,
-                          tuple ranges, uintptr_t x, uintptr_t stream=0, uintptr_t y=0):
-
-
-    _launch_groups(keys, halo_keys, num_rows, tables, members, offsets, partials, first_group, num_groups, cls, -1,
-                   ranges, x, stream, y)
-
-
-def launch_groups_binned(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, dict tables, uintptr_t members,
-                         uintptr_t offsets, uintptr_t partials, int64_t first_group, int64_t num_groups, int cls,
-                         int bucket, tuple ranges, uintptr_t x, uintptr_t stream=0, uintptr_t y=0):
-
-
-    if not 0 <= bucket <= 6:
-        raise ValueError(f"bucket must be in 0 to 6; got {bucket}")
-    _launch_groups(keys, halo_keys, num_rows, tables, members, offsets, partials, first_group, num_groups, cls, bucket,
-                   ranges, x, stream, y)
-
-
-cdef _launch_groups(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, dict tables, uintptr_t members,
-                    uintptr_t offsets, uintptr_t partials, int64_t first_group, int64_t num_groups, int cls, int bucket,
-                    tuple ranges, uintptr_t x, uintptr_t stream, uintptr_t y=0):
-
-
-    cdef FsKeys key_struct
-    memset(&key_struct, 0, sizeof(key_struct))
-    key_struct.keys = <const uint64_t*>keys
-    key_struct.halo_keys = <const uint64_t*>halo_keys
-    key_struct.num_rows = num_rows
-    key_struct.num_orbitals = tables["num_orbitals"]
-    key_struct.key_words = tables.get("key_words", 1)
-    cdef FsTables table_struct = _tables(tables)
-    cdef FsGroups group_struct
-    memset(&group_struct, 0, sizeof(group_struct))
-    group_struct.members = <const uint32_t*>members
-    group_struct.offsets = <const int32_t*>offsets
-    group_struct.partials = <double*>partials
-    group_struct.y = <double*>y
-    group_struct.first_group = first_group
-    group_struct.num_groups = num_groups
-    group_struct.cls = cls
-    group_struct.bucket = bucket if bucket >= 0 else 0
-    group_struct.output_begin = ranges[0]
-    group_struct.output_end = ranges[1]
-    group_struct.source_begin = ranges[2]
-    group_struct.source_end = ranges[3]
+    cdef FsDiagonalLines lines
+    memset(&lines, 0, sizeof(lines))
+    lines.x = <const double*>x
+    lines.y = <double*>y
+    lines.alpha_lines = <const uint64_t* const*>alpha_lines
+    lines.alpha_strings = <const uint64_t*>alpha_strings
+    lines.beta_strings = <const uint64_t*>beta_strings
+    lines.alpha_energy = <const double*>alpha_energy
+    lines.beta_energy = <const double*>beta_energy
+    lines.pair = <const double*>pair
+    lines.num_lines = num_lines
+    lines.num_orbitals = num_orbitals
+    lines.string_words = string_words
     cdef int status
     with nogil:
-        if bucket < 0:
-            status = fs_launch_groups_uniform(&key_struct, &table_struct, &group_struct, <const double*>x, <void*>stream)
-        else:
-            status = fs_launch_groups_binned(&key_struct, &table_struct, &group_struct, <const double*>x, <void*>stream)
+        status = fs_launch_diagonal_lines(&lines, <void*>stream)
     if status != 0:
-        raise _launch_error("full-string group kernel", status)
+        raise _launch_error("full-string diagonal lines launch", status)
 
 
-cdef FsKeyBatch _key_batch(dict values) except *:
-    """Return the ``FsKeyBatch`` with the given fields; pointers are integer addresses."""
-    cdef FsKeyBatch out
+def clique_offsets_scratch_bytes(int64_t num_cliques):
+
+    return fs_clique_offsets_scratch_bytes(num_cliques)
+
+
+cdef FsParentBatch _parent_batch(dict values) except *:
+    """Return the ``FsParentBatch`` with the given fields; pointers are integer addresses."""
+    cdef FsParentBatch out
     memset(&out, 0, sizeof(out))
-    out.alpha_start = <const int64_t*><uintptr_t>values["alpha_start"]
-    out.alpha_words = <const uint32_t*><uintptr_t>values["alpha_words"]
+    out.alpha_lines = <const uint64_t* const*><uintptr_t>values["alpha_lines"]
     out.beta_start = <const int64_t*><uintptr_t>values["beta_start"]
     out.beta_words = <const uint64_t*><uintptr_t>values["beta_words"]
     out.string_start = <const int32_t*><uintptr_t>values["string_start"]
@@ -352,8 +301,8 @@ cdef FsKeyBatch _key_batch(dict values) except *:
     out.beta_string_start = <const int32_t*><uintptr_t>values["beta_string_start"]
     out.beta_strings = <const int32_t*><uintptr_t>values["beta_strings"]
     out.beta_orbitals = <const uint16_t*><uintptr_t>values["beta_orbitals"]
-    out.beta_keys = <const int32_t*><uintptr_t>values["beta_keys"]
-    out.word_key = <int32_t*><uintptr_t>values["word_key"]
+    out.beta_parents = <const int32_t*><uintptr_t>values["beta_parents"]
+    out.word_parent = <int32_t*><uintptr_t>values["word_parent"]
     out.block_string = <int32_t*><uintptr_t>values["block_string"]
     out.seen = <uint64_t*><uintptr_t>values.get("seen", 0)
     out.shared = <uint64_t*><uintptr_t>values.get("shared", 0)
@@ -363,55 +312,80 @@ cdef FsKeyBatch _key_batch(dict values) except *:
     out.masks = <void*><uintptr_t>values.get("masks", 0)
     out.found = <int32_t*><uintptr_t>values.get("found", 0)
     out.found_size = <int32_t*><uintptr_t>values.get("found_size", 0)
-    out.groups = <int32_t*><uintptr_t>values.get("groups", 0)
+    out.cliques = <int32_t*><uintptr_t>values.get("cliques", 0)
     out.scan_scratch = <void*><uintptr_t>values["scan_scratch"]
     out.offsets = <int32_t*><uintptr_t>values.get("offsets", 0)
     out.members = <FsMember*><uintptr_t>values.get("members", 0)
     out.counters = <int32_t*><uintptr_t>values["counters"]
-    out.key_groups = <uint64_t*><uintptr_t>values.get("key_groups", 0)
-    out.key_members = <uint64_t*><uintptr_t>values.get("key_members", 0)
+    out.parent_cliques = <uint64_t*><uintptr_t>values.get("parent_cliques", 0)
+    out.parent_members = <uint64_t*><uintptr_t>values.get("parent_members", 0)
+    out.parent_pairs = <uint64_t*><uintptr_t>values.get("parent_pairs", 0)
     out.scan_scratch_bytes = values["scan_scratch_bytes"]
-    out.first_key = values["first_key"]
-    out.num_keys = values["num_keys"]
+    out.first_parent = values["first_parent"]
+    out.num_parents = values["num_parents"]
     out.num_cells = values["num_cells"]
     out.num_words = values["num_words"]
     out.max_shared = values["max_shared"]
-    out.num_groups = values["num_groups"]
+    out.num_cliques = values["num_cliques"]
+    out.x_remote = NULL
+    out.y_remote = NULL
+    out.split_row = 0x7FFFFFFFFFFFFFFF
     out.cls = values["cls"]
-    out.keys_per_beta = values["keys_per_beta"]
-    out.wide_masks = values["wide_masks"]
+    out.parents_per_beta = values["parents_per_beta"]
+    out.mask_bits = values["mask_bits"]
+    if out.cls == kMixed and fs_mask_size(out.mask_bits) == 0:
+        raise ValueError(f"mask_bits {out.mask_bits} is not 32, 64 or 128")
     out.wide_orbitals = values["wide_orbitals"]
+    out.write_warp = values.get("write_warp", 0)
     return out
 
 
-def launch_find_groups(dict batch, uintptr_t stream):
-    """Find the groups of a batch of keys; see ``fs_find_groups``."""
-    cdef FsKeyBatch key_batch = _key_batch(batch)
+def launch_find_cliques(dict batch, uintptr_t stream):
+    """Find the cliques of a batch of parents; see ``fs_find_cliques``."""
+    cdef FsParentBatch parent_batch = _parent_batch(batch)
     cdef int status
     with nogil:
-        status = fs_find_groups(&key_batch, <void*>stream)
+        status = fs_find_cliques(&parent_batch, <void*>stream)
     if status != 0:
-        raise _launch_error("full-string group search", status)
+        raise _launch_error("full-string clique search", status)
 
 
-def launch_write_groups(dict batch, uintptr_t stream):
-    """Write the groups that ``launch_find_groups`` found; see ``fs_write_groups``."""
-    cdef FsKeyBatch key_batch = _key_batch(batch)
+def launch_write_cliques(dict batch, uintptr_t stream):
+    """Write the cliques that ``launch_find_cliques`` found; see ``fs_write_cliques``."""
+    cdef FsParentBatch parent_batch = _parent_batch(batch)
     cdef int status
     with nogil:
-        status = fs_write_groups(&key_batch, <void*>stream)
+        status = fs_write_cliques(&parent_batch, <void*>stream)
     if status != 0:
-        raise _launch_error("full-string group members", status)
+        raise _launch_error("full-string clique members", status)
 
 
-def launch_multiply_groups(dict batch, dict tables, const int32_t[::1] bucket_sizes, uintptr_t x, uintptr_t y,
-                           uintptr_t stream):
-    """Add the products of the groups that ``launch_write_groups`` wrote; see ``fs_multiply_groups``."""
-    cdef FsKeyBatch key_batch = _key_batch(batch)
+def launch_write_members(dict batch, uintptr_t stream):
+    """Write the members of the cliques of ``launch_write_cliques`` again, with the kernel ``write_warp`` selects."""
+    cdef FsParentBatch parent_batch = _parent_batch(batch)
+    cdef int status
+    with nogil:
+        status = fs_write_members(&parent_batch, <void*>stream)
+    if status != 0:
+        raise _launch_error("full-string clique members", status)
+
+
+def launch_multiply_cliques(dict batch, dict tables, const int32_t[::1] bucket_sizes, uintptr_t x, uintptr_t y,
+                           uintptr_t stream, uintptr_t x_remote=0, uintptr_t y_remote=0,
+                           int64_t split_row=0x7FFFFFFFFFFFFFFF):
+    """Add the products of the cliques that ``launch_write_cliques`` wrote; see ``fs_multiply_cliques``.
+
+    Rows from ``split_row`` on address ``x_remote`` and ``y_remote`` at the row minus ``split_row``.
+    """
+    cdef FsParentBatch parent_batch = _parent_batch(batch)
+    parent_batch.x_remote = <const double*>x_remote
+    parent_batch.y_remote = <double*>y_remote
+    parent_batch.split_row = split_row
     cdef FsPairTables pair_tables
     pair_tables.singles = <const double*><uintptr_t>tables["singles"]
     pair_tables.doubles = <const double*><uintptr_t>tables["doubles"]
     pair_tables.mixed = <const double*><uintptr_t>tables["mixed"]
+    pair_tables.doubles_beta_offset = tables["doubles_beta_offset"]
     pair_tables.alpha_strings = <const uint64_t*><uintptr_t>tables["alpha_strings"]
     pair_tables.beta_strings = <const uint64_t*><uintptr_t>tables["beta_strings"]
     pair_tables.opposite_offset = tables["opposite_offset"]
@@ -423,87 +397,14 @@ def launch_multiply_groups(dict batch, dict tables, const int32_t[::1] bucket_si
         pair_tables.beta_reference[k] = tables["beta_reference"][k]
     cdef int status
     with nogil:
-        status = fs_multiply_groups(&key_batch, &pair_tables, &bucket_sizes[0], <const double*>x, <double*>y,
+        status = fs_multiply_cliques(&parent_batch, &pair_tables, &bucket_sizes[0], <const double*>x, <double*>y,
                                     <void*>stream)
     if status != 0:
-        raise _launch_error("full-string group products", status)
+        raise _launch_error("full-string clique products", status)
 
 
-def reduce_scratch_bytes(int64_t num_entries, int end_bit):
-
-    return fs_reduce_scratch_bytes(num_entries, end_bit)
-
-
-def launch_reduce(uintptr_t rows, uintptr_t rows_alt, uintptr_t values, uintptr_t values_alt, uintptr_t scratch,
-                  size_t scratch_bytes, int64_t num_entries, int end_bit, int32_t row_begin, int32_t row_end, uintptr_t y,
-                  uintptr_t stream=0):
-
-
-    if not 0 <= num_entries < 2**31:
-        raise ValueError(f"num_entries must be in [0, 2^31); got {num_entries}")
-    cdef FsReduce reduce
-    memset(&reduce, 0, sizeof(reduce))
-    reduce.rows = <int32_t*>rows
-    reduce.rows_alt = <int32_t*>rows_alt
-    reduce.values = <double*>values
-    reduce.values_alt = <double*>values_alt
-    reduce.scratch = <void*>scratch
-    reduce.y = <double*>y
-    reduce.num_entries = num_entries
-    reduce.scratch_bytes = scratch_bytes
-    reduce.end_bit = end_bit
-    reduce.row_begin = row_begin
-    reduce.row_end = row_end
-    cdef int status
-    with nogil:
-        status = fs_launch_reduce(&reduce, <void*>stream)
-    if status != 0:
-        raise _launch_error("full-string reduce", status)
-
-
-def reduce_plan_scratch_bytes(int64_t num_entries, int end_bit):
-
-    return fs_reduce_plan_scratch_bytes(num_entries, end_bit)
-
-
-def build_reduce_plan(uintptr_t rows, uintptr_t rows_alt, uintptr_t positions, uintptr_t positions_alt,
-                      uintptr_t scratch, size_t scratch_bytes, int64_t num_entries, int end_bit,
-                      uintptr_t sorted_positions, uintptr_t run_rows, uintptr_t run_counts, uintptr_t num_runs,
-                      uintptr_t stream=0):
-
-
-    if not 0 <= num_entries < 2**31:
-        raise ValueError(f"num_entries must be in [0, 2^31); got {num_entries}")
-    cdef int status
-    with nogil:
-        status = fs_build_reduce_plan(<int32_t*>rows, <int32_t*>rows_alt, <int32_t*>positions, <int32_t*>positions_alt,
-                                      <void*>scratch, scratch_bytes, num_entries, end_bit, <int32_t*>sorted_positions,
-                                      <int32_t*>run_rows, <int32_t*>run_counts, <int32_t*>num_runs, <void*>stream)
-    if status != 0:
-        raise _launch_error("full-string reduce plan", status)
-
-
-def launch_gather_runs(uintptr_t perm, uintptr_t run_rows, uintptr_t run_starts, int64_t num_runs, uintptr_t values,
-                       uintptr_t y, uintptr_t stream=0):
-
-
-    cdef FsRuns runs
-    memset(&runs, 0, sizeof(runs))
-    runs.perm = <const int32_t*>perm
-    runs.run_rows = <const int32_t*>run_rows
-    runs.run_starts = <const int32_t*>run_starts
-    runs.values = <const double*>values
-    runs.y = <double*>y
-    runs.num_runs = num_runs
-    cdef int status
-    with nogil:
-        status = fs_launch_gather_runs(&runs, <void*>stream)
-    if status != 0:
-        raise _launch_error("full-string gather runs", status)
-
-
-def launch_rdm_groups(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, int num_orbitals, uintptr_t members,
-                      uintptr_t offsets, int64_t first_group, int64_t num_groups, int cls, tuple ranges, uintptr_t x,
+def launch_rdm_cliques(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, int num_orbitals, uintptr_t members,
+                      uintptr_t offsets, int64_t first_clique, int64_t num_cliques, int cls, tuple ranges, uintptr_t x,
                       dict rdm, uintptr_t stream=0, int bucket=-1, int half=0, int key_words=1):
 
 
@@ -518,18 +419,18 @@ def launch_rdm_groups(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, int
     key_struct.num_rows = num_rows
     key_struct.num_orbitals = num_orbitals
     key_struct.key_words = key_words
-    cdef FsGroups group_struct
-    memset(&group_struct, 0, sizeof(group_struct))
-    group_struct.members = <const uint32_t*>members
-    group_struct.offsets = <const int32_t*>offsets
-    group_struct.first_group = first_group
-    group_struct.num_groups = num_groups
-    group_struct.cls = cls
-    group_struct.bucket = bucket
-    group_struct.output_begin = ranges[0]
-    group_struct.output_end = ranges[1]
-    group_struct.source_begin = ranges[2]
-    group_struct.source_end = ranges[3]
+    cdef FsCliques clique_struct
+    memset(&clique_struct, 0, sizeof(clique_struct))
+    clique_struct.members = <const uint32_t*>members
+    clique_struct.offsets = <const int32_t*>offsets
+    clique_struct.first_clique = first_clique
+    clique_struct.num_cliques = num_cliques
+    clique_struct.cls = cls
+    clique_struct.bucket = bucket
+    clique_struct.output_begin = ranges[0]
+    clique_struct.output_end = ranges[1]
+    clique_struct.source_begin = ranges[2]
+    clique_struct.source_end = ranges[3]
     cdef FsRdm out
     memset(&out, 0, sizeof(out))
     out.gamma_alpha = <double*><uintptr_t>rdm["gamma_alpha"]
@@ -545,9 +446,9 @@ def launch_rdm_groups(uintptr_t keys, uintptr_t halo_keys, int64_t num_rows, int
     out.half = half
     cdef int status
     with nogil:
-        status = fs_launch_rdm_groups(&key_struct, &group_struct, &out, <const double*>x, <void*>stream)
+        status = fs_launch_rdm_cliques(&key_struct, &clique_struct, &out, <const double*>x, <void*>stream)
     if status != 0:
-        raise _launch_error("full-string RDM group launch", status)
+        raise _launch_error("full-string RDM clique launch", status)
 
 
 def launch_pair_occupation(uintptr_t keys, int64_t num_rows, uintptr_t x, uintptr_t occupation, int sectors,

@@ -389,12 +389,11 @@ FULL_STRS_KERNEL_SOURCES = [
     os.path.join("fulqrum", "gpu", "kernels", "full_strs", name)
     for name in (
         "diagonal.cu",
-        "groups.cu",
-        "find_groups.cu",
-        "multiply_groups.cu",
-        "reduce.cu",
+        "cliques.cu",
+        "find_cliques.cu",
+        "multiply_cliques.cu",
         "param_sizes.cu",
-        "rdm_groups.cu",
+        "rdm_cliques.cu",
     )
 ]
 

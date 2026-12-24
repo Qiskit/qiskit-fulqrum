@@ -16,8 +16,8 @@
 #include <cuda_runtime.h>
 
 #include "elements.cuh"
-#include "group_pairs.cuh"
 #include "launch.hpp"
+#include "sorted_search.cuh"
 
 namespace
 {
@@ -219,30 +219,31 @@ __device__ __forceinline__ bool counts_once(
 }
 
 template <int W, int CLS>
-__global__ void __launch_bounds__(kRdmThreads) rdm_group_kernel(const FsKeys keys,
-                                                                const FsGroups groups,
-                                                                const FsRdm out,
-                                                                const double* __restrict__ x)
+__global__ void __launch_bounds__(kRdmThreads) rdm_clique_kernel(const FsKeys keys,
+                                                                 const FsCliques cliques,
+                                                                 const FsRdm out,
+                                                                 const double* __restrict__ x)
 {
     const int lane = threadIdx.x & 31;
     const std::int64_t warp = (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const std::int64_t num_warps = (std::int64_t(gridDim.x) * blockDim.x) >> 5;
-    for(std::int64_t g = groups.first_group + warp; g < groups.first_group + groups.num_groups;
+    for(std::int64_t g = cliques.first_clique + warp;
+        g < cliques.first_clique + cliques.num_cliques;
         g += num_warps)
     {
-        const std::int32_t begin = groups.offsets[g];
-        const std::int32_t end = groups.offsets[g + 1];
+        const std::int32_t begin = cliques.offsets[g];
+        const std::int32_t end = cliques.offsets[g + 1];
         const std::int32_t first_output =
-            begin + dev::members_below(groups.members + begin, end - begin, groups.output_begin);
+            begin + dev::members_below(cliques.members + begin, end - begin, cliques.output_begin);
         const std::int32_t last_output =
-            begin + dev::members_below(groups.members + begin, end - begin, groups.output_end);
+            begin + dev::members_below(cliques.members + begin, end - begin, cliques.output_end);
         const std::int32_t first_source =
-            begin + dev::members_below(groups.members + begin, end - begin, groups.source_begin);
+            begin + dev::members_below(cliques.members + begin, end - begin, cliques.source_begin);
         const std::int32_t last_source =
-            begin + dev::members_below(groups.members + begin, end - begin, groups.source_end);
+            begin + dev::members_below(cliques.members + begin, end - begin, cliques.source_end);
         for(std::int32_t k = first_output; k < last_output; k++)
         {
-            const std::uint32_t out_row = groups.members[k];
+            const std::uint32_t out_row = cliques.members[k];
             const double c_out = x[out_row];
             if(c_out == 0.0)
             {
@@ -255,7 +256,7 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_group_kernel(const FsKeys key
                 {
                     continue;
                 }
-                const std::uint32_t row = groups.members[s];
+                const std::uint32_t row = cliques.members[s];
                 const std::uint64_t* ket = dev::key_of<W>(keys, row);
                 const double value = c_out * x[row];
                 if(value == 0.0 || !counts_once<W>(out, k, s, bra, ket) ||
@@ -271,7 +272,7 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_group_kernel(const FsKeys key
 
 template <int W, int CLS, int TILE, int MPL>
 __global__ void __launch_bounds__(kRdmThreads) rdm_tile_kernel(const FsKeys keys,
-                                                               const FsGroups groups,
+                                                               const FsCliques cliques,
                                                                const FsRdm out,
                                                                const double* __restrict__ x)
 {
@@ -280,15 +281,15 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_tile_kernel(const FsKeys keys
     const int tile_in_warp = (threadIdx.x & 31) / TILE;
     const std::int64_t warp = (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const std::int64_t num_warps = (std::int64_t(gridDim.x) * blockDim.x) >> 5;
-    const std::int64_t last_group = groups.first_group + groups.num_groups;
+    const std::int64_t last_clique = cliques.first_clique + cliques.num_cliques;
     const unsigned int mask = 0xffffffffu;
-    for(std::int64_t first = groups.first_group + warp * kTilesPerWarp; first < last_group;
+    for(std::int64_t first = cliques.first_clique + warp * kTilesPerWarp; first < last_clique;
         first += num_warps * kTilesPerWarp)
     {
         const std::int64_t g = first + tile_in_warp;
-        const bool active = g < last_group;
-        const std::int32_t begin = active ? groups.offsets[g] : 0;
-        const int m = active ? groups.offsets[g + 1] - begin : 0;
+        const bool active = g < last_clique;
+        const std::int32_t begin = active ? cliques.offsets[g] : 0;
+        const int m = active ? cliques.offsets[g + 1] - begin : 0;
         std::uint64_t key[MPL][2 * W];
         double value[MPL];
         int bounds[4] = {0, 0, 0, 0};
@@ -304,7 +305,7 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_tile_kernel(const FsKeys keys
             }
             if(j < m)
             {
-                const std::uint32_t row = groups.members[begin + j];
+                const std::uint32_t row = cliques.members[begin + j];
                 const std::uint64_t* source = dev::key_of<W>(keys, row);
 #pragma unroll
                 for(int word = 0; word < 2 * W; word++)
@@ -312,10 +313,10 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_tile_kernel(const FsKeys keys
                     key[slot][word] = source[word];
                 }
                 value[slot] = x[row];
-                bounds[0] += row < groups.output_begin ? 1 : 0;
-                bounds[1] += row < groups.output_end ? 1 : 0;
-                bounds[2] += row < groups.source_begin ? 1 : 0;
-                bounds[3] += row < groups.source_end ? 1 : 0;
+                bounds[0] += row < cliques.output_begin ? 1 : 0;
+                bounds[1] += row < cliques.output_end ? 1 : 0;
+                bounds[2] += row < cliques.source_begin ? 1 : 0;
+                bounds[3] += row < cliques.source_end ? 1 : 0;
             }
         }
 #pragma unroll
@@ -377,7 +378,7 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_tile_kernel(const FsKeys keys
 
 template <int W, int CLS>
 __global__ void __launch_bounds__(kRdmThreads) rdm_block_kernel(const FsKeys keys,
-                                                                const FsGroups groups,
+                                                                const FsCliques cliques,
                                                                 const FsRdm out,
                                                                 const double* __restrict__ x)
 {
@@ -386,23 +387,25 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_block_kernel(const FsKeys key
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     constexpr int kWarps = kRdmThreads / 32;
-    for(std::int64_t g = groups.first_group + blockIdx.x;
-        g < groups.first_group + groups.num_groups;
+    for(std::int64_t g = cliques.first_clique + blockIdx.x;
+        g < cliques.first_clique + cliques.num_cliques;
         g += gridDim.x)
     {
-        const std::int32_t begin = groups.offsets[g];
-        const int m = groups.offsets[g + 1] - begin;
-        const int output_first = dev::members_below(groups.members + begin, m, groups.output_begin);
-        const int output_last = dev::members_below(groups.members + begin, m, groups.output_end);
-        const int source_first = dev::members_below(groups.members + begin, m, groups.source_begin);
-        const int source_last = dev::members_below(groups.members + begin, m, groups.source_end);
+        const std::int32_t begin = cliques.offsets[g];
+        const int m = cliques.offsets[g + 1] - begin;
+        const int output_first =
+            dev::members_below(cliques.members + begin, m, cliques.output_begin);
+        const int output_last = dev::members_below(cliques.members + begin, m, cliques.output_end);
+        const int source_first =
+            dev::members_below(cliques.members + begin, m, cliques.source_begin);
+        const int source_last = dev::members_below(cliques.members + begin, m, cliques.source_end);
         const bool staged = m <= kRdmSharedMembers;
         __syncthreads();
         if(staged)
         {
             for(int j = threadIdx.x; j < m; j += kRdmThreads)
             {
-                const std::uint32_t row = groups.members[begin + j];
+                const std::uint32_t row = cliques.members[begin + j];
                 const std::uint64_t* source = dev::key_of<W>(keys, row);
 #pragma unroll
                 for(int word = 0; word < 2 * W; word++)
@@ -416,8 +419,8 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_block_kernel(const FsKeys key
         for(int k = output_first + warp; k < output_last; k += kWarps)
         {
             const std::uint64_t* bra =
-                staged ? shared_keys + k * 2 * W : dev::key_of<W>(keys, groups.members[begin + k]);
-            const double c_out = staged ? shared_values[k] : x[groups.members[begin + k]];
+                staged ? shared_keys + k * 2 * W : dev::key_of<W>(keys, cliques.members[begin + k]);
+            const double c_out = staged ? shared_values[k] : x[cliques.members[begin + k]];
             if(c_out == 0.0)
             {
                 continue;
@@ -428,7 +431,7 @@ __global__ void __launch_bounds__(kRdmThreads) rdm_block_kernel(const FsKeys key
                 {
                     continue;
                 }
-                const std::uint32_t row = staged ? 0u : groups.members[begin + j];
+                const std::uint32_t row = staged ? 0u : cliques.members[begin + j];
                 const std::uint64_t* ket =
                     staged ? shared_keys + j * 2 * W : dev::key_of<W>(keys, row);
                 const double v = c_out * (staged ? shared_values[j] : x[row]);
@@ -473,46 +476,46 @@ __global__ void __launch_bounds__(kRdmThreads) pair_occupation_kernel(const FsKe
 
 template <int W, int CLS, int TILE, int MPL>
 int launch_rdm_tile(const FsKeys& keys,
-                    const FsGroups& groups,
+                    const FsCliques& cliques,
                     const FsRdm& out,
                     const double* x,
                     const cudaStream_t stream)
 {
     const std::int64_t tiles_per_block = kRdmThreads / TILE;
     const std::int64_t blocks =
-        std::min(kMaxRdmBlocks, (groups.num_groups + tiles_per_block - 1) / tiles_per_block);
+        std::min(kMaxRdmBlocks, (cliques.num_cliques + tiles_per_block - 1) / tiles_per_block);
     rdm_tile_kernel<W, CLS, TILE, MPL>
         <<<static_cast<unsigned int>(std::max<std::int64_t>(1, blocks)), kRdmThreads, 0, stream>>>(
-            keys, groups, out, x);
+            keys, cliques, out, x);
     return int(cudaGetLastError());
 }
 
 template <int W, int CLS>
 int launch_rdm(const FsKeys& keys,
-               const FsGroups& groups,
+               const FsCliques& cliques,
                const FsRdm& out,
                const double* x,
                const cudaStream_t stream)
 {
-    switch(groups.bucket)
+    switch(cliques.bucket)
     {
     case 0:
-        return launch_rdm_tile<W, CLS, 4, 1>(keys, groups, out, x, stream);
+        return launch_rdm_tile<W, CLS, 4, 1>(keys, cliques, out, x, stream);
     case 1:
-        return launch_rdm_tile<W, CLS, 8, 1>(keys, groups, out, x, stream);
+        return launch_rdm_tile<W, CLS, 8, 1>(keys, cliques, out, x, stream);
     case 2:
-        return launch_rdm_tile<W, CLS, 16, 1>(keys, groups, out, x, stream);
+        return launch_rdm_tile<W, CLS, 16, 1>(keys, cliques, out, x, stream);
     case 3:
-        return launch_rdm_tile<W, CLS, 32, 1>(keys, groups, out, x, stream);
+        return launch_rdm_tile<W, CLS, 32, 1>(keys, cliques, out, x, stream);
     case 4:
-        return launch_rdm_tile<W, CLS, 32, 2>(keys, groups, out, x, stream);
+        return launch_rdm_tile<W, CLS, 32, 2>(keys, cliques, out, x, stream);
     case 5:
     case 6: {
-        const std::int64_t blocks = std::min(kMaxRdmBlocks, groups.num_groups);
+        const std::int64_t blocks = std::min(kMaxRdmBlocks, cliques.num_cliques);
         rdm_block_kernel<W, CLS><<<static_cast<unsigned int>(std::max<std::int64_t>(1, blocks)),
                                    kRdmThreads,
                                    0,
-                                   stream>>>(keys, groups, out, x);
+                                   stream>>>(keys, cliques, out, x);
         return int(cudaGetLastError());
     }
     default:
@@ -520,10 +523,10 @@ int launch_rdm(const FsKeys& keys,
     }
     const std::int64_t warps_per_block = kRdmThreads / 32;
     const std::int64_t blocks =
-        std::min(kMaxRdmBlocks, (groups.num_groups + warps_per_block - 1) / warps_per_block);
-    rdm_group_kernel<W, CLS>
+        std::min(kMaxRdmBlocks, (cliques.num_cliques + warps_per_block - 1) / warps_per_block);
+    rdm_clique_kernel<W, CLS>
         <<<static_cast<unsigned int>(std::max<std::int64_t>(1, blocks)), kRdmThreads, 0, stream>>>(
-            keys, groups, out, x);
+            keys, cliques, out, x);
     return int(cudaGetLastError());
 }
 
@@ -545,23 +548,23 @@ int key_words(const FsKeys& keys)
 
 template <int W>
 int launch_rdm_class(const FsKeys& keys,
-                     const FsGroups& groups,
+                     const FsCliques& cliques,
                      const FsRdm& out,
                      const double* x,
                      const cudaStream_t s)
 {
-    switch(groups.cls)
+    switch(cliques.cls)
     {
     case dev::kAlphaSingle:
-        return launch_rdm<W, dev::kAlphaSingle>(keys, groups, out, x, s);
+        return launch_rdm<W, dev::kAlphaSingle>(keys, cliques, out, x, s);
     case dev::kAlphaDouble:
-        return launch_rdm<W, dev::kAlphaDouble>(keys, groups, out, x, s);
+        return launch_rdm<W, dev::kAlphaDouble>(keys, cliques, out, x, s);
     case dev::kBetaSingle:
-        return launch_rdm<W, dev::kBetaSingle>(keys, groups, out, x, s);
+        return launch_rdm<W, dev::kBetaSingle>(keys, cliques, out, x, s);
     case dev::kBetaDouble:
-        return launch_rdm<W, dev::kBetaDouble>(keys, groups, out, x, s);
+        return launch_rdm<W, dev::kBetaDouble>(keys, cliques, out, x, s);
     case dev::kMixed:
-        return launch_rdm<W, dev::kMixed>(keys, groups, out, x, s);
+        return launch_rdm<W, dev::kMixed>(keys, cliques, out, x, s);
     default:
         return int(cudaErrorInvalidValue);
     }
@@ -593,10 +596,13 @@ int launch_occupation_sectors(const FsKeys& keys,
 extern "C"
 {
 
-    int fs_launch_rdm_groups(
-        const FsKeys* keys, const FsGroups* groups, const FsRdm* out, const double* x, void* stream)
+    int fs_launch_rdm_cliques(const FsKeys* keys,
+                              const FsCliques* cliques,
+                              const FsRdm* out,
+                              const double* x,
+                              void* stream)
     {
-        if(groups->num_groups <= 0)
+        if(cliques->num_cliques <= 0)
         {
             return int(cudaSuccess);
         }
@@ -604,9 +610,9 @@ extern "C"
         switch(key_words(*keys))
         {
         case 1:
-            return launch_rdm_class<1>(*keys, *groups, *out, x, s);
+            return launch_rdm_class<1>(*keys, *cliques, *out, x, s);
         case 2:
-            return launch_rdm_class<2>(*keys, *groups, *out, x, s);
+            return launch_rdm_class<2>(*keys, *cliques, *out, x, s);
         default:
             return int(cudaErrorInvalidValue);
         }

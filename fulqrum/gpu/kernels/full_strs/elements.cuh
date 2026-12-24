@@ -15,25 +15,50 @@
 
 #include <cstdint>
 
+#include "../../full_strs/src/clique_class.hpp"
 #include "params.hpp"
 
 namespace fq::full_strs::device
 {
 
-enum MoveClass : int
+// The kernel files reach this namespace by a using-directive or the alias `dev`, which do not see the
+// enclosing `fq::full_strs`; these declarations bring the class ids of the host header into it.
+using fq::full_strs::kAlphaDouble;
+using fq::full_strs::kAlphaSingle;
+using fq::full_strs::kBetaDouble;
+using fq::full_strs::kBetaSingle;
+using fq::full_strs::kMixed;
+
+// An alpha line holds its bit words in spans of up to 64 bytes: the row of the first determinant of the span
+// in the low half of a 64-bit value, then up to seven words of bits. Only the last span can be shorter.
+constexpr int kSpanWords = 7;
+constexpr int kSpanParts = 8;
+
+// Returns bit word number `word` of an alpha line.
+__device__ __forceinline__ std::uint64_t alpha_word(const std::uint64_t* line, const int word)
 {
-    kAlphaSingle = 0,
-    kAlphaDouble = 1,
-    kBetaSingle = 2,
-    kBetaDouble = 3,
-    kMixed = 4
-};
+    const int span = word / kSpanWords;
+    return line[span * kSpanParts + 1 + (word - span * kSpanWords)];
+}
 
-__device__ __constant__ const signed char kDoubleSlot[16] = {
-    -1, -1, -1, 0, -1, 1, 2, -1, -1, 2, 1, -1, 0, -1, -1, -1};
+// Returns the number of determinants of an alpha line before bit word number `word`, plus the row of the line start.
+__device__ __forceinline__ std::uint32_t alpha_row_before(const std::uint64_t* line, const int word)
+{
+    const int span = word / kSpanWords;
+    const int slot = word - span * kSpanWords;
+    const std::uint64_t* parts = line + span * kSpanParts;
+    std::uint32_t row = static_cast<std::uint32_t>(parts[0]);
+#pragma unroll
+    for(int k = 0; k < kSpanWords - 1; k++)
+    {
+        if(k < slot)
+        {
+            row += static_cast<std::uint32_t>(__popcll(parts[1 + k]));
+        }
+    }
 
-__device__ __constant__ const signed char kMixedSlot[16] = {
-    -1, -1, -1, -1, -1, 0, 1, -1, -1, 1, 0, -1, -1, -1, -1, -1};
+    return row;
+}
 
 template <int W>
 __device__ __forceinline__ bool has_orbital(const std::uint64_t* words, const int orbital)
@@ -41,18 +66,10 @@ __device__ __forceinline__ bool has_orbital(const std::uint64_t* words, const in
     return ((words[orbital >> 6] >> (orbital & 63)) & 1ull) != 0;
 }
 
-__device__ __forceinline__ std::int64_t pair_rank(const int p, const int q)
+// The same rank in 32 bits; q is below 128, so q * (q - 1) fits.
+__device__ __forceinline__ int pair_rank32(const int p, const int q)
 {
-    return std::int64_t(q) * (q - 1) / 2 + p;
-}
-
-__device__ __forceinline__ std::int64_t quad_rank(const int* pos)
-{
-    const std::int64_t z = pos[3];
-    const std::int64_t y = pos[2];
-    const std::int64_t x = pos[1];
-    return z * (z - 1) * (z - 2) * (z - 3) / 24 + y * (y - 1) * (y - 2) / 6 + x * (x - 1) / 2 +
-           pos[0];
+    return ((q * (q - 1)) >> 1) + p;
 }
 
 template <int W>
@@ -133,123 +150,6 @@ __device__ __forceinline__ bool pair_counts(const std::uint64_t* out, const std:
     else
     {
         return flip_count<W>(out, source) != 0 && flip_count<W>(out + W, source + W) != 0;
-    }
-}
-
-template <int W>
-__device__ __forceinline__ double single_element(
-    const FsTables& tables, const std::uint64_t* out, const int sector, const int p, const int q)
-{
-    const int n = tables.num_orbitals;
-    const std::uint64_t* own = out + sector * W;
-    const std::uint64_t* other = out + (1 - sector) * W;
-    const int dir = has_orbital<W>(own, p) ? 0 : 1;
-    const std::int64_t index = (sector * tables.num_pairs + pair_rank(p, q)) * 2 + dir;
-    const double* delta = tables.single_delta + index * 2 * n;
-    const double* own_delta = delta + sector * n;
-    const double* other_delta = delta + (1 - sector) * n;
-    double other_sum = 0.0;
-#pragma unroll
-    for(int word = 0; word < W; word++)
-    {
-        std::uint64_t bits = other[word];
-        while(bits != 0)
-        {
-            other_sum += other_delta[word * 64 + __ffsll(static_cast<long long>(bits)) - 1];
-            bits &= bits - 1;
-        }
-    }
-    double own_sum = tables.single_reference[index];
-    const std::uint64_t* reference = tables.reference + sector * W;
-#pragma unroll
-    for(int word = 0; word < W; word++)
-    {
-        std::uint64_t bits = own[word] ^ reference[word];
-        while(bits != 0)
-        {
-            const int r = word * 64 + __ffsll(static_cast<long long>(bits)) - 1;
-            bits &= bits - 1;
-            if(r != p && r != q)
-            {
-                own_sum += has_orbital<W>(own, r) ? own_delta[r] : -own_delta[r];
-            }
-        }
-    }
-    const double value = tables.single_value[index] + other_sum + own_sum;
-    return between_parity<W>(own, p, q) ? -value : value;
-}
-
-template <int W>
-__device__ __forceinline__ double
-double_element(const FsTables& tables, const std::uint64_t* out, const int sector, const int* pos)
-{
-    const std::uint64_t* own = out + sector * W;
-    const int pattern = int(has_orbital<W>(own, pos[0])) | int(has_orbital<W>(own, pos[1])) << 1 |
-                        int(has_orbital<W>(own, pos[2])) << 2 |
-                        int(has_orbital<W>(own, pos[3])) << 3;
-    const int slot = kDoubleSlot[pattern];
-    if(slot < 0)
-    {
-        return 0.0;
-    }
-    const double value =
-        tables.double_value[(sector * tables.num_quads + quad_rank(pos)) * 3 + slot];
-    const bool odd =
-        between_parity<W>(own, pos[0], pos[1]) != between_parity<W>(own, pos[2], pos[3]);
-    return odd ? -value : value;
-}
-
-template <int W>
-__device__ __forceinline__ double
-mixed_element(const FsTables& tables, const std::uint64_t* out, const int* alpha, const int* beta)
-{
-    const int pattern =
-        int(has_orbital<W>(out, alpha[0])) | int(has_orbital<W>(out, alpha[1])) << 1 |
-        int(has_orbital<W>(out + W, beta[0])) << 2 | int(has_orbital<W>(out + W, beta[1])) << 3;
-    const int slot = kMixedSlot[pattern];
-    if(slot < 0)
-    {
-        return 0.0;
-    }
-    const std::int64_t index =
-        pair_rank(alpha[0], alpha[1]) * tables.num_pairs + pair_rank(beta[0], beta[1]);
-    const double value = tables.mixed_value[index * 2 + slot];
-    const bool odd =
-        between_parity<W>(out, alpha[0], alpha[1]) != between_parity<W>(out + W, beta[0], beta[1]);
-    return odd ? -value : value;
-}
-
-template <int W, int CLS>
-__device__ __forceinline__ double
-element(const FsTables& tables, const std::uint64_t* out, const std::uint64_t* source)
-{
-    int alpha[4];
-    int beta[4];
-    if constexpr(CLS == kAlphaSingle)
-    {
-        flip_orbitals<W>(out, source, alpha, 2);
-        return single_element<W>(tables, out, 0, alpha[0], alpha[1]);
-    }
-    else if constexpr(CLS == kBetaSingle)
-    {
-        flip_orbitals<W>(out + W, source + W, beta, 2);
-        return single_element<W>(tables, out, 1, beta[0], beta[1]);
-    }
-    else if constexpr(CLS == kAlphaDouble)
-    {
-        flip_orbitals<W>(out, source, alpha, 4);
-        return double_element<W>(tables, out, 0, alpha);
-    }
-    else if constexpr(CLS == kBetaDouble)
-    {
-        flip_orbitals<W>(out + W, source + W, beta, 4);
-        return double_element<W>(tables, out, 1, beta);
-    }
-    else
-    {
-        flip_orbitals<W>(out, source, alpha, 2);
-        flip_orbitals<W>(out + W, source + W, beta, 2);
-        return mixed_element<W>(tables, out, alpha, beta);
     }
 }
 

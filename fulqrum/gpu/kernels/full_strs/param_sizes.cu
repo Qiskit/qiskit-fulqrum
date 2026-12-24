@@ -24,28 +24,29 @@ extern "C"
         return cudaGetErrorName(static_cast<cudaError_t>(status));
     }
 
+    std::size_t fs_pair_tables_abi()
+    {
+        return offsetof(FsPairTables, doubles_beta_offset);
+    }
+
     std::size_t fs_param_struct_size(const int which)
     {
         switch(which)
         {
         case kFsKeys:
             return sizeof(FsKeys);
-        case kFsTables:
-            return sizeof(FsTables);
         case kFsVectors:
             return sizeof(FsVectors);
-        case kFsGroups:
-            return sizeof(FsGroups);
-        case kFsReduce:
-            return sizeof(FsReduce);
-        case kFsRuns:
-            return sizeof(FsRuns);
+        case kFsCliques:
+            return sizeof(FsCliques);
         case kFsRdm:
             return sizeof(FsRdm);
-        case kFsKeyBatch:
-            return sizeof(FsKeyBatch);
+        case kFsParentBatch:
+            return sizeof(FsParentBatch);
         case kFsPairTables:
             return sizeof(FsPairTables);
+        case kFsDiagonalLines:
+            return sizeof(FsDiagonalLines);
         default:
             return 0;
         }

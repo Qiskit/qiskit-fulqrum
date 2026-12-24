@@ -23,73 +23,54 @@ extern "C"
 
     int fs_launch_diagonal(const FsVectors* vectors, void* stream);
 
-    int fs_launch_groups_uniform(const FsKeys* keys,
-                                 const FsTables* tables,
-                                 const FsGroups* groups,
-                                 const double* x,
-                                 void* stream);
+    int fs_launch_diagonal_lines(const FsDiagonalLines* lines, void* stream);
 
-    int fs_launch_groups_binned(const FsKeys* keys,
-                                const FsTables* tables,
-                                const FsGroups* groups,
-                                const double* x,
-                                void* stream);
+    int fs_launch_string_energies(const std::uint64_t* strings,
+                                  std::int64_t num_strings,
+                                  int num_words,
+                                  int shift,
+                                  int num_orbitals,
+                                  const double* single,
+                                  const double* pair,
+                                  double constant,
+                                  double* out,
+                                  void* stream);
 
-    std::size_t fs_group_offsets_scratch_bytes(std::int64_t num_groups);
+    std::size_t fs_clique_offsets_scratch_bytes(std::int64_t num_cliques);
 
-    int fs_launch_group_offsets(const std::uint16_t* sizes,
-                                std::int64_t num_groups,
-                                std::int32_t* offsets,
-                                void* scratch,
-                                std::size_t scratch_bytes,
-                                void* stream);
+    // Finds the cliques of a batch of parents. Writes the clique count and the bucket sizes to counters.
+    // If parent_cliques is not null, only adds the clique, member and pair counts of each parent.
+    int fs_find_cliques(const FsParentBatch* batch, void* stream);
 
-    // Finds groups for a key batch, writing total group count and size-bucket counts to `counters`.
-    // If `key_groups != nullptr`, runs a count-only pass updating per-key group/member counts.
-    int fs_find_groups(const FsKeyBatch* batch, void* stream);
+    // Writes the offsets and the members of the cliques that fs_find_cliques found.
+    int fs_write_cliques(const FsParentBatch* batch, void* stream);
+    // Writes the members again with the kernel that write_warp selects: the cliques are already sorted and counted.
+    int fs_write_members(const FsParentBatch* batch, void* stream);
 
-    // Buckets groups found by fs_find_groups and writes their `offsets` and `members`.
-    int fs_write_groups(const FsKeyBatch* batch, void* stream);
-
-    // Accumulates group matvec contributions into `y` using `bucket_sizes` (group counts per size bucket).
-    int fs_multiply_groups(const FsKeyBatch* batch,
-                           const FsPairTables* tables,
-                           const std::int32_t* bucket_sizes,
-                           const double* x,
-                           double* y,
-                           void* stream);
-
-    std::size_t fs_reduce_scratch_bytes(std::int64_t num_entries, int end_bit);
-
-    int fs_launch_reduce(const FsReduce* reduce, void* stream);
-
-    std::size_t fs_reduce_plan_scratch_bytes(std::int64_t num_entries, int end_bit);
-
-    int fs_build_reduce_plan(std::int32_t* rows,
-                             std::int32_t* rows_alt,
-                             std::int32_t* positions,
-                             std::int32_t* positions_alt,
-                             void* scratch,
-                             std::size_t scratch_bytes,
-                             std::int64_t num_entries,
-                             int end_bit,
-                             std::int32_t* sorted_positions,
-                             std::int32_t* run_rows,
-                             std::int32_t* run_counts,
-                             std::int32_t* num_runs,
-                             void* stream);
-
-    int fs_launch_gather_runs(const FsRuns* runs, void* stream);
+    // Adds the products of the cliques that fs_write_cliques wrote to y. bucket_sizes holds the
+    // number of cliques in each size bucket.
+    int fs_multiply_cliques(const FsParentBatch* batch,
+                            const FsPairTables* tables,
+                            const std::int32_t* bucket_sizes,
+                            const double* x,
+                            double* y,
+                            void* stream);
 
     std::size_t fs_param_struct_size(int which);
 
+    // Returns the offset of `doubles_beta_offset` in `FsPairTables`; a library built before the field is missing it.
+    std::size_t fs_pair_tables_abi();
+
+    // Returns the size in bytes of the mask type of a mixed batch, or 0 if `mask_bits` is not 32, 64 or 128.
+    std::size_t fs_mask_size(int mask_bits);
+
     const char* fs_error_name(int status);
 
-    int fs_launch_rdm_groups(const FsKeys* keys,
-                             const FsGroups* groups,
-                             const FsRdm* out,
-                             const double* x,
-                             void* stream);
+    int fs_launch_rdm_cliques(const FsKeys* keys,
+                              const FsCliques* cliques,
+                              const FsRdm* out,
+                              const double* x,
+                              void* stream);
 
     int fs_launch_pair_occupation(const FsKeys* keys,
                                   const double* x,

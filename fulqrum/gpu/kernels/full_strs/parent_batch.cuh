@@ -23,10 +23,10 @@ namespace fq::full_strs::device
 // FsMember orbitals: bits 0-7 and 8-14 hold the two orbitals; bit 15 is the sign.
 constexpr unsigned int kNegative = 1u << 15;
 
-// The number of group size buckets. bitmap.py holds the matching counter layout.
+// The number of clique size buckets. cliques.py holds the matching counter layout.
 constexpr int kNumBuckets = 7;
 
-// Returns the bucket of a group of at least 2 members: bucket b holds sizes 2^(b+1) to
+// Returns the bucket of a clique of at least 2 members: bucket b holds sizes 2^(b+1) to
 // 2^(b+2) - 1, and the last bucket also holds all larger sizes.
 __device__ __forceinline__ int size_bucket(const int size)
 {
@@ -44,7 +44,7 @@ __device__ __forceinline__ unsigned int second_orbital(const unsigned int orbita
     return orbitals >> 8 & 0x7f;
 }
 
-// Returns the orbitals of a mixed group member: the alpha orbital, then the beta orbital.
+// Returns the orbitals of a mixed clique member: the alpha orbital, then the beta orbital.
 __device__ __forceinline__ std::uint32_t mixed_orbitals(const unsigned int alpha,
                                                         const unsigned int beta)
 {
@@ -56,16 +56,18 @@ __device__ __forceinline__ std::int64_t thread_index()
     return std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
 }
 
-// Returns the key of a cell.
-__device__ __forceinline__ std::int64_t cell_key(const FsKeyBatch& batch, const std::int64_t cell)
+// Returns the parent of a cell.
+__device__ __forceinline__ std::int64_t cell_parent(const FsParentBatch& batch,
+                                                    const std::int64_t cell)
 {
-    return batch.first_key + batch.word_key[cell >> 6];
+    return batch.first_parent + batch.word_parent[cell >> 6];
 }
 
-// Returns the first cell of a key.
-__device__ __forceinline__ std::int64_t first_cell(const FsKeyBatch& batch, const std::int64_t key)
+// Returns the first cell of a parent.
+__device__ __forceinline__ std::int64_t first_cell(const FsParentBatch& batch,
+                                                   const std::int64_t parent)
 {
-    return batch.cell_start[key] - batch.cell_start[batch.first_key];
+    return batch.cell_start[parent] - batch.cell_start[batch.first_parent];
 }
 
 } // namespace fq::full_strs::device
