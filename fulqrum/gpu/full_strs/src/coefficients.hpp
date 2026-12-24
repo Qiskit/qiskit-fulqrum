@@ -985,19 +985,216 @@ inline CoefficientTables<W, T> build_coefficients(const OperatorTerms<W>& terms,
     return tables;
 }
 
+/**
+ * Compiles <=2-orbital diagonal terms into constant/single/pair tables for fast evaluation.
+ *
+ * Spin-orbital indexing: alpha [0, N), beta [N, 2N). Higher-order terms remain in `many`.
+ */
+template <std::size_t W, typename T>
+class DiagonalEnergies
+{
+public:
+    explicit DiagonalEnergies(const OperatorTerms<W>& terms)
+        : num_orbitals(terms.num_orbitals)
+        , size(2 * static_cast<std::size_t>(terms.num_orbitals))
+        , single(size, T(0))
+        , pair(size * size, T(0))
+    {
+        many.num_words = 2 * W;
+        for(std::size_t term = 0; term < terms.diagonal.real_values.size(); term++)
+        {
+            add_term(terms.diagonal, term);
+        }
+    }
+
+    /** Sets out[row] to the diagonal element of each key. */
+    void evaluate(const Word* keys, const std::int64_t num_rows, T* out) const
+    {
+#pragma omp parallel
+        {
+            Orbitals orbitals;
+            std::vector<T> field; // Pair energy of each opposite-spin orbital with the cached spin.
+            T cached_energy = T(0);
+            const Word* cached_key = nullptr;
+            int cached_spin = 0;
+#pragma omp for schedule(static)
+            for(std::int64_t row = 0; row < num_rows; row++)
+            {
+                const Word* key = keys + static_cast<std::size_t>(row) * 2 * W;
+                const bool same_cached =
+                    cached_key != nullptr &&
+                    std::equal(key + static_cast<std::size_t>(cached_spin) * W,
+                               key + static_cast<std::size_t>(cached_spin + 1) * W,
+                               cached_key + static_cast<std::size_t>(cached_spin) * W);
+                if(!same_cached)
+                {
+                    cached_spin = 0;
+                    if(row + 1 < num_rows)
+                    {
+                        const Word* next = key + 2 * W;
+                        if(!std::equal(key, key + W, next) &&
+                           std::equal(key + W, key + 2 * W, next + W))
+                        {
+                            cached_spin = 1;
+                        }
+                    }
+                    cached_key = key;
+                    const int count = list_spin(key, cached_spin, orbitals);
+                    cached_energy = constant + string_energy(orbitals, count);
+                    set_field(orbitals, count, cached_spin, field);
+                }
+
+                const int other_spin = 1 - cached_spin;
+                const int count = list_spin(key, other_spin, orbitals);
+                T energy = cached_energy + string_energy(orbitals, count);
+                for(int k = 0; k < count; k++)
+                {
+                    energy += field[orbitals[static_cast<std::size_t>(k)]];
+                }
+                out[row] = energy + term_sum<T>(many, 0, many.real_values.size(), key);
+            }
+        }
+    }
+
+private:
+    using Orbitals = std::array<std::size_t, kWordBits * W>;
+
+    int num_orbitals;
+    std::size_t size;
+    T constant = T(0);
+    std::vector<T> single;
+    std::vector<T> pair; // Entry (p, q) is set for p > q only.
+    TermMasks many;
+
+    int list_spin(const Word* key, const int spin, Orbitals& out) const
+    {
+        int found[kWordBits * W];
+        const int count = list_orbitals<W>(
+            key + static_cast<std::size_t>(spin) * W, found, kWordBits * static_cast<int>(W));
+        for(int k = 0; k < count; k++)
+        {
+            out[static_cast<std::size_t>(k)] =
+                static_cast<std::size_t>(spin * num_orbitals + found[k]);
+        }
+        return count;
+    }
+
+    T string_energy(const Orbitals& orbitals, const int count) const
+    {
+        T energy = T(0);
+        for(std::size_t k = 0; k < static_cast<std::size_t>(count); k++)
+        {
+            const T* pairs = pair.data() + orbitals[k] * size;
+            energy += single[orbitals[k]];
+            for(std::size_t l = 0; l < k; l++)
+            {
+                energy += pairs[orbitals[l]];
+            }
+        }
+        return energy;
+    }
+
+    void set_field(const Orbitals& cached,
+                   const int count,
+                   const int cached_spin,
+                   std::vector<T>& field) const
+    {
+        field.assign(size, T(0));
+        const std::size_t n = static_cast<std::size_t>(num_orbitals);
+        if(cached_spin == 0)
+        {
+            for(std::size_t beta = n; beta < size; beta++)
+            {
+                for(std::size_t k = 0; k < static_cast<std::size_t>(count); k++)
+                {
+                    field[beta] += pair[beta * size + cached[k]];
+                }
+            }
+        }
+        else
+        {
+            for(std::size_t alpha = 0; alpha < n; alpha++)
+            {
+                for(std::size_t k = 0; k < static_cast<std::size_t>(count); k++)
+                {
+                    field[alpha] += pair[cached[k] * size + alpha];
+                }
+            }
+        }
+    }
+
+    void add_term(const TermMasks& masks, const std::size_t term)
+    {
+        const Word* mask = masks.words.data() + 3 * 2 * W * term;
+        const Word* expect = mask + 2 * W;
+        const Word* parity = expect + 2 * W;
+        T value;
+        if constexpr(std::is_same_v<T, double>)
+        {
+            value = masks.real_values[term];
+        }
+        else
+        {
+            value = masks.complex_values[term];
+        }
+
+        std::array<std::size_t, 2> orbitals{};
+        std::array<double, 2> empty{1.0, 1.0}; // The factor of an empty orbital.
+        std::array<double, 2> change{}; // The change of the factor when it is occupied.
+        std::size_t count = 0;
+        for(std::size_t p = 0; p < size; p++)
+        {
+            const std::size_t n = static_cast<std::size_t>(num_orbitals);
+            const std::size_t orbital = p % n;
+            const std::size_t word = p / n * W + orbital / kWordBits;
+            const auto has_bit = [&](const Word* words) {
+                return (words[word] >> (orbital % kWordBits) & 1) != 0;
+            };
+            if(!has_bit(mask) && !has_bit(parity))
+            {
+                continue;
+            }
+            if(count == 2)
+            {
+                many.words.insert(many.words.end(), mask, mask + 3 * 2 * W);
+                many.real_values.push_back(masks.real_values[term]);
+                many.complex_values.push_back(masks.complex_values[term]);
+                return;
+            }
+            const double sign = has_bit(parity) ? -1.0 : 1.0;
+            const double occupied = has_bit(mask) && !has_bit(expect) ? 0.0 : sign;
+            empty[count] = has_bit(mask) && has_bit(expect) ? 0.0 : 1.0;
+            change[count] = occupied - empty[count];
+            orbitals[count] = p;
+            count++;
+        }
+
+        constant += value * empty[0] * empty[1];
+        if(count >= 1)
+        {
+            single[orbitals[0]] += value * change[0] * empty[1];
+        }
+        if(count == 2)
+        {
+            single[orbitals[1]] += value * change[1] * empty[0];
+            pair[orbitals[1] * size + orbitals[0]] += value * change[0] * change[1];
+        }
+    }
+};
+
+template <std::size_t W, typename T>
+inline std::vector<T>
+diagonal_values(const OperatorTerms<W>& terms, const Word* keys, const std::int64_t num_rows)
+{
+    std::vector<T> out(static_cast<std::size_t>(num_rows));
+    DiagonalEnergies<W, T>(terms).evaluate(keys, num_rows, out.data());
+    return out;
+}
+
 template <std::size_t W, typename T>
 inline std::vector<T> diagonal_values(const OperatorTerms<W>& terms, const KeyStore<W>& store)
 {
-    const std::int64_t num_rows = store.num_rows();
-    const std::size_t num_terms = terms.diagonal.real_values.size();
-    std::vector<T> out(static_cast<std::size_t>(num_rows));
-#pragma omp parallel for schedule(static)
-    for(std::int64_t row = 0; row < num_rows; row++)
-    {
-        out[static_cast<std::size_t>(row)] =
-            term_sum<T>(terms.diagonal, 0, num_terms, store.alpha(row));
-    }
-    return out;
+    return diagonal_values<W, T>(terms, store.keys.data(), store.num_rows());
 }
 
 } // namespace fq::full_strs

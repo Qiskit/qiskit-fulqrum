@@ -127,10 +127,23 @@ def test_tables_equal_terms_on_small_operators():
         assert min(nonzero) > 100
 
 
-def test_diagonal_equals_the_subspace_hamiltonian():
+@pytest.mark.parametrize(
+    "terms",
+    [
+        [],
+        [("", [], 0.7), ("Z", [1], 0.3), ("0", [9], 0.4), ("1", [8], 0.5)],
+        [("ZZ", [0, 7], 0.2), ("Z0", [3, 8], 0.6), ("01", [2, 15], 0.9)],
+        [("111", [0, 1, 9], 0.8), ("Z01", [2, 5, 12], 0.1), ("ZZZZ", [1, 4, 8, 11], 1)],
+    ],
+)
+def test_diagonal_equals_the_subspace_hamiltonian(terms):
     rng = np.random.default_rng(4)
     norb = 8
     op = random_operator(norb, 5)
+    if terms:
+        extra = fq.QubitOperator(2 * norb, terms)
+        extra.set_type(2)
+        op += extra
     keys = np.stack(
         [
             random_strings(rng, np.arange(norb), 4, 200),
