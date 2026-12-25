@@ -19,7 +19,7 @@ Required
 
    "cython", 3.0.5, "The glue between C++ and Python"
    "numpy", 2.0, "Used as array interface between Python and C++"
-   "orjson", "any", "IO for saving operators"
+   "meteorjson", "any", "IO for saving operators"
    "psutil", "any", "Get system information such as available memory"
    "scipy", "1.14.0", "Needed for `scipy.sparse.linalg.LinearOperator` class"
 
