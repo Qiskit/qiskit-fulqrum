@@ -370,11 +370,9 @@ def test_spin_penalty_matches_the_addon_default_solver(h4):
     penalized eigenvalue differs from ``<H>``: the check would fail if the
     eigenvalue were reported as the energy.
     """
-    from qiskit_addon_sqd.fermion import solve_sci
-
     hcore, eri, norb, nelec = h4
     shift = inspect.signature(pyscf.fci.addons.fix_spin_).parameters["shift"].default
-    expected = solve_sci(
+    expected = sqd_fermion.solve_sci(
         (STRINGS_A, STRINGS_B), hcore, eri, norb=norb, nelec=nelec, spin_sq=0.0
     )
     assert expected.sci_state.spin_square() > 1e-3
