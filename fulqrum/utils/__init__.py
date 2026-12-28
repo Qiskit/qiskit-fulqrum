@@ -26,6 +26,10 @@ IO
 Spin operators
 --------------
 
+Spin operators, and spin penalties that select states of a given total spin. The
+guide :doc:`Target a spin state with a spin penalty </spin_penalties>` shows how to
+use them.
+
 .. autosummary::
    :toctree: ../stubs/
 
@@ -42,6 +46,8 @@ Spin operators
 
 SQD helpers
 -----------
+
+Helper functions that build the alpha and beta strings of an SQD subspace.
 
 .. autosummary::
    :toctree: ../stubs/

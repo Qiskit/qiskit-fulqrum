@@ -10,22 +10,25 @@
 # copyright notice, and modified files need to carry a notice indicating
 # that they have been altered from the originals.
 
-"""Helpers for the sample-based quantum diagonalization (SQD) loop."""
+"""Helper functions for the sample-based quantum diagonalization (SQD) loop."""
 
 from collections import OrderedDict
 
 
 def split_alpha_beta(full_bitstrings):
-    """Split full bitstrings into ordered, de-duplicated alpha and beta halves.
+    """Split full bitstrings into their alpha and beta halves, without duplicates.
+
+    The beta half is the left half of each bitstring, and the alpha half is the right
+    half. The halves keep the order of their first appearance, so that a caller can
+    keep a stable order across iterations.
 
     Parameters:
         full_bitstrings (list[str]): Full bitstrings, each of even length ``2 * N``.
 
     Returns:
-        tuple[OrderedDict, OrderedDict]: ``(alpha_halfs, beta_halfs)`` as
-        order-preserving sets (dict keys). Insertion order is preserved so a
-        caller can keep a stable precedence across iterations. Returns empty
-        dicts if ``full_bitstrings`` is empty.
+        tuple[OrderedDict, OrderedDict]: The alpha halves and the beta halves, as the
+        keys of two ordered dictionaries. Both dictionaries are empty when
+        ``full_bitstrings`` is empty.
     """
     alpha = OrderedDict()
     beta = OrderedDict()
@@ -47,23 +50,30 @@ def build_spin_separated_half_strings(
     num_b,
     pool_by_weight=True,
 ):
-    """Build alpha and beta half-string sets for one SQD subspace construction.
+    """Build the alpha and beta half strings for one SQD subspace.
+
+    The half strings come in the following order, without duplicates: the
+    Hartree-Fock half string of each spin, the halves of ``carryover_full_strs``, and
+    the halves of ``batch``.
 
     Parameters:
-        carryover_full_strs (list[str]): Full carryover bitstrings from the
-            previous round.
-        batch (list[str]): Full bitstrings recovered/subsampled in this batch.
-        num_orbitals (int): Number of spatial orbitals ``N`` (half the qubit
-            count).
+        carryover_full_strs (list[str]): Full bitstrings that carry over from the
+            previous iteration.
+        batch (list[str]): Full bitstrings of this batch, after configuration
+            recovery and subsampling.
+        num_orbitals (int): Number of spatial orbitals ``N``, which is half the number
+            of qubits.
         num_a (int): Number of spin-up (alpha) electrons.
         num_b (int): Number of spin-down (beta) electrons.
-        pool_by_weight (bool): If ``True`` (default) offer each observed half to
-            whichever spin its Hamming weight matches. If ``False`` route halves
-            strictly by the side they appeared on.
+        pool_by_weight (bool): If ``True``, the default, add each half to each spin
+            whose number of electrons equals the Hamming weight of the half. If
+            ``False``, add the left half to the beta strings and the right half to the
+            alpha strings.
 
     Returns:
-        tuple[OrderedDict, OrderedDict]: ``(alpha_halfs, beta_halfs)`` as
-        order-preserving sets, Hartree-Fock first.
+        tuple[OrderedDict, OrderedDict]: The alpha half strings and the beta half
+        strings, as the keys of two ordered dictionaries, with the Hartree-Fock
+        strings first.
     """
     alpha_dict = OrderedDict()
     beta_dict = OrderedDict()

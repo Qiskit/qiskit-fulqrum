@@ -22,7 +22,7 @@ from .. import __version__ as VERSION
 from .qubit_operator cimport QubitOperator
 from ..utils.io import dict_to_json, json_to_dict
 from ..exceptions import FulqrumError
-from ..convert import fcidump_to_fq_fermionic_op
+from ..convert import fcidump_to_fq_op
 
 
 from pathlib import Path
@@ -201,19 +201,21 @@ cdef class FermionicOperator():
         return out
 
     def multiply(self, FermionicOperator other):
-        """Operator product of two FermionicOperators.
+        """Return the operator product of two ``FermionicOperator`` objects.
 
-        Computes ``self * other`` as a fermionic operator. The resulting
-        operator may have repeated indices or terms. A subsequent
-        JW transform or explicit ``combine_repeat_indices`` /
-        ``combine_repeated_terms`` call can combine them.
+        The product ``self @ other`` can have repeated indices or repeated terms. The
+        extended Jordan-Wigner transformation combines them, and so do the methods
+        ``combine_repeat_indices`` and ``combine_repeat_terms``.
 
         Parameters:
-            other (FermionicOperator): The right-hand operator. Must have the
+            other (FermionicOperator): The operator on the right. It must have the
                 same width as ``self``.
 
         Returns:
-            FermionicOperator: The product ``self * other``.
+            FermionicOperator: The product ``self @ other``.
+
+        Raises:
+            FulqrumError: The two operators have different widths.
         """
         if self.oper.width != other.oper.width:
             raise FulqrumError("Operators must have the same width")
@@ -222,7 +224,7 @@ cdef class FermionicOperator():
         return out
 
     def __matmul__(self, FermionicOperator other):
-        """Operator product ``self @ other`` (see :meth:`multiply`)."""
+        """Return the operator product ``self @ other``, as :meth:`multiply` does."""
         return self.multiply(other)
 
     @cython.boundscheck(False)
@@ -590,4 +592,4 @@ cdef class FermionicOperator():
 
     @classmethod
     def from_fcidump(self, filename):
-        return fcidump_to_fq_fermionic_op(filename)
+        return fcidump_to_fq_op(filename)

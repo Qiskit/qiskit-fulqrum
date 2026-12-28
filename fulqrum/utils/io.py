@@ -13,7 +13,7 @@
 """Fulqrum helper utilities for input and output"""
 
 import lzma
-import orjson
+import meteorjson as orjson
 from pathlib import Path
 
 from ..exceptions import FulqrumError

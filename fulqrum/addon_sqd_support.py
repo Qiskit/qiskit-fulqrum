@@ -13,14 +13,14 @@
 """Support for using Fulqrum as a solver for the Qiskit SQD addon.
 
 This module builds the ``sci_solver`` that
-:func:`qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian` expects, so that
+:func:`qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian` expects, so that
 it is straightforward for a user to leverage Fulqrum with the addon's configuration
 recovery loop.
 
-``qiskit-addon-sqd`` is imported lazily in this module, and the rest of Fulqrum is
+``qiskit-sqd`` is imported lazily in this module, and the rest of Fulqrum is
 usable without it. To install the two together, use the addon's own extra::
 
-    pip install "qiskit-addon-sqd[fulqrum]"
+    pip install "qiskit-sqd[fulqrum]"
 """
 
 from __future__ import annotations
@@ -56,8 +56,8 @@ def sci_solver_from_integrals(
     """Build an SQD addon ``sci_solver`` that diagonalizes with Fulqrum.
 
     The returned function matches the ``sci_solver`` interface of
-    `qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian
-    <https://qiskit.github.io/qiskit-addon-sqd/stubs/qiskit_addon_sqd.fermion.diagonalize_fermionic_hamiltonian.html>`__,
+    `qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian
+    <https://qiskit.github.io/qiskit-sqd/apidocs/qiskit_sqd.fermion.html#qiskit_sqd.fermion.diagonalize_fermionic_hamiltonian>`__,
     so it can be passed straight to that function's ``sci_solver`` argument::
 
         solver = sci_solver_from_integrals(hcore, eri)
@@ -69,34 +69,35 @@ def sci_solver_from_integrals(
     here, rather than on every diagonalization. The integrals that the addon passes to
     the solver on each call are therefore ignored.
 
-    To target a spin, pass ``spin_penalty``. This is the counterpart of the
-    ``spin_sq`` argument of the addon's default solver::
+    To target a total spin, pass the weight of a spin penalty as ``spin_penalty``.
+    The default solver of the SQD addon takes the target value of ``S^2`` as its
+    ``spin_sq`` argument instead::
 
         solver = sci_solver_from_integrals(hcore, eri, spin_penalty=0.1)
 
     Args:
         one_body_integrals: The one-body integrals, as given to the SQD addon.
         two_body_integrals: The two-body integrals, as given to the SQD addon.
-        spin_penalty: The weight ``lam`` of a spin penalty, or ``None`` (the default)
-            for none. With a weight, each subspace is diagonalized with
+        spin_penalty: The weight ``lam`` of a spin penalty, or ``None``, the default,
+            for no penalty. With a weight, the solver diagonalizes each subspace with
             ``H + lam * (S^2 - s(s+1))``, or with ``H + lam * (S^2 - s(s+1))^2`` when
-            ``s`` is above the lowest spin of the electron sector, where ``S^2`` is
-            projected onto the subspace. This is the penalty of PySCF's
-            ``fci.addons.fix_spin_``, which the addon's default solver applies for
-            ``spin_sq``, with ``spin_penalty`` as its ``shift``. In a truncated
-            subspace the weight can change which state is found, so it is set here
-            rather than left to a default. The reported energy is ``<H>`` of the
-            state, not the penalized eigenvalue.
-        target_s: The target spin ``s`` of ``spin_penalty``. ``None`` (the default)
+            ``s`` is higher than the lowest spin of the electron sector. The operator
+            ``S^2`` is projected onto the subspace. This penalty is the penalty of the
+            ``fci.addons.fix_spin_`` function of PySCF, which the default solver of
+            the addon applies for ``spin_sq``, with ``spin_penalty`` as its
+            ``shift``. In a truncated subspace, the weight can change which state the
+            solver finds, so the weight has no default value. The solver reports
+            ``<H>`` of each state, not the penalized eigenvalue.
+        target_s: The target spin ``s`` of the penalty. The default, ``None``,
             targets the lowest spin of the electron sector, ``|N_alpha - N_beta| / 2``.
-            The addon's ``spin_sq`` is ``s(s+1)``.
+            The ``spin_sq`` argument of the addon equals ``s(s+1)``.
         **kwargs: Forwarded to :func:`_sci_solver_from_qubit_operator`.
 
     Returns:
         A function suitable for the SQD addon's ``sci_solver`` argument.
 
     Raises:
-        ValueError: ``target_s`` is given without ``spin_penalty``, or
+        ValueError: ``target_s`` is set without ``spin_penalty``, or
             ``spin_penalty`` is not positive.
     """
     if spin_penalty is None:
@@ -231,7 +232,7 @@ def _sci_solver_from_qubit_operator(
 
 @dataclass(frozen=True)
 class _SpinPenalty:
-    """A spin penalty: ``S^2`` on the same subspaces as the Hamiltonian, and its settings."""
+    """A spin penalty: ``S^2`` on the subspaces of the Hamiltonian, and the settings."""
 
     s_squared: Any
     weight: float
@@ -359,9 +360,12 @@ def _solve_one(
     eigensolver_kwargs: dict,
     penalty: _SpinPenalty | None = None,
 ):
-    # Imported here so that the module can be imported without qiskit-addon-sqd
+    # Imported here so that the module can be imported without qiskit-sqd
     # installed, which keeps it usable for introspection and documentation builds.
-    from qiskit_addon_sqd.fermion import SCIResult, SCIState
+    try:
+        from qiskit_sqd.fermion import SCIResult, SCIState
+    except ImportError:  # qiskit-addon-sqd, before the rename to qiskit-sqd
+        from qiskit_addon_sqd.fermion import SCIResult, SCIState
 
     # A Fulqrum Subspace sorts each list of half strings, and the amplitudes are
     # unpacked below on the assumption that the sorted order matches the order of

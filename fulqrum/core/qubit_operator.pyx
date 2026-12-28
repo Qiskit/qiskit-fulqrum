@@ -31,6 +31,7 @@ from .bitset cimport Bitset
 from .constants cimport width_t
 from .constants import np_width_t
 
+
 from collections.abc import Iterable
 from pathlib import Path
 import time
@@ -506,13 +507,11 @@ cdef class QubitOperator():
         return out
 
     def multiply(self, QubitOperator other):
-        """Operator product of two QubitOperators.
+        """Multiply two ``QubitOperator`` objects. This method is not implemented.
 
-        Note:
-            Not implemented yet. To build a product of operators, construct
-            it at the `fulqrum.core.fermi_operator.FermionicOperator` level
-            (which supports ``multiply`` / ``@``) and then apply
-            ``extended_jw_transformation``.
+        To build a product of operators, multiply them as ``FermionicOperator``
+        objects, which support ``multiply`` and ``@``, and then call
+        ``extended_jw_transformation()`` on the product.
 
         Raises:
             NotImplementedError: Always.
@@ -524,7 +523,7 @@ cdef class QubitOperator():
         )
 
     def __matmul__(self, QubitOperator other):
-        """Operator product ``self @ other`` (see :meth:`multiply`)."""
+        """Multiply two ``QubitOperator`` objects, as :meth:`multiply` does."""
         return self.multiply(other)
 
     @cython.boundscheck(False)
@@ -997,6 +996,19 @@ cdef class QubitOperator():
         cdef QubitOperator out = QubitOperator(1) #dummy width
         out.oper = out.oper.from_json(str(filename))
         return out
+
+    @classmethod
+    def from_fcidump(self, filename):
+        """Load a QubitOperator from a FCIDump file
+
+        Parameters:
+            filename (str): File to load from
+
+        Returns:
+            QubitOperator
+        """
+        from ..convert import fcidump_to_fq_op
+        return fcidump_to_fq_op(filename, optype=1)
 
     def fast_diag_compatible(self):
         """Is operator compatible with fast diagonal computation
