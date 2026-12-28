@@ -407,14 +407,12 @@ typedef struct FermionicOperator
             return *this;
         }
         FermionicOperator out = FermionicOperator(this->width);
-        static const std::vector<int> collapsed_values = {
-            1, -1, 5, -1, -1, 2, -1, 6, -1, 5, -1, 1, 6, -1, 2, -1};
         std::vector<FermionicTerm_t> temp_terms;
         temp_terms.resize(this->size());
 #pragma omp parallel for schedule(dynamic) if(this->size() > 65536)
         for(std::size_t kk = 0; kk < terms.size(); kk++)
         {
-            deflate_term_indices(terms[kk], temp_terms[kk], collapsed_values);
+            temp_terms[kk] = deflate_term_indices(terms[kk]);
         }
         out.terms.reserve(this->size());
         for(std::size_t kk = 0; kk < terms.size(); kk++)
@@ -457,9 +455,6 @@ typedef struct FermionicOperator
         for(kk = 0; kk < num_terms; kk++)
         {
             jw_term(fermi.terms[kk], out.terms[kk]);
-            // elements are added high to low, so must reverse to get correct order
-            std::reverse(out.terms[kk].indices.begin(), out.terms[kk].indices.end());
-            std::reverse(out.terms[kk].values.begin(), out.terms[kk].values.end());
             set_offdiag_weight_phase_struct(out.terms[kk]);
             set_term_proj_indices(out.terms[kk]);
         }

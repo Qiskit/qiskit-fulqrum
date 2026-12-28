@@ -22,7 +22,7 @@ from .. import __version__ as VERSION
 from .qubit_operator cimport QubitOperator
 from ..utils.io import dict_to_json, json_to_dict
 from ..exceptions import FulqrumError
-from ..convert import fcidump_to_fq_fermionic_op
+from ..convert import fcidump_to_fq_op
 
 
 from pathlib import Path
@@ -565,4 +565,4 @@ cdef class FermionicOperator():
 
     @classmethod
     def from_fcidump(self, filename):
-        return fcidump_to_fq_fermionic_op(filename)
+        return fcidump_to_fq_op(filename)
