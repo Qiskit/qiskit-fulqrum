@@ -12,7 +12,7 @@
  * that they have been altered from the originals.
  */
 #pragma once
-#include <boost/dynamic_bitset.hpp>
+#include "../../core/src/dynamic_bitset.hpp"
 #include <complex>
 #include <cstdlib>
 #include <iostream>
@@ -70,8 +70,8 @@ double open_ramps(const QubitOperator& oper,
 
     auto* output_bitsets = out_subspace.get_bitsets();
 
-    std::vector<boost::dynamic_bitset<std::size_t>> current_rows;
-    std::vector<boost::dynamic_bitset<std::size_t>> next_rows;
+    std::vector<DynamicBitset<std::size_t>> current_rows;
+    std::vector<DynamicBitset<std::size_t>> next_rows;
     for(kk = 0; kk < out_subspace.size(); kk++)
     {
         next_rows.push_back(output_bitsets[kk].first);
@@ -84,7 +84,7 @@ double open_ramps(const QubitOperator& oper,
     double col_energy = 0;
     double energy_amp = 0;
 
-    boost::dynamic_bitset<std::size_t> col_vec;
+    DynamicBitset<std::size_t> col_vec;
     const std::vector<width_t>* group_inds;
     std::size_t* out_col_ptr;
     std::size_t group;
@@ -95,7 +95,7 @@ double open_ramps(const QubitOperator& oper,
 
     struct Candidate
     {
-        boost::dynamic_bitset<std::size_t> col_vec;
+        DynamicBitset<std::size_t> col_vec;
         double est_delta;
         double next_prefactor;
     };
@@ -121,7 +121,7 @@ double open_ramps(const QubitOperator& oper,
                                      energy_amp) schedule(dynamic)
         for(kk = 0; kk < current_rows.size(); kk++)
         {
-            const boost::dynamic_bitset<size_t>& row = current_rows.at(kk);
+            const DynamicBitset<size_t>& row = current_rows.at(kk);
             std::vector<uint8_t> row_set_bits(row.size(), 0);
             std::vector<Candidate> row_candidates;
             bitset_to_bitvec(row, row_set_bits);

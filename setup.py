@@ -114,7 +114,6 @@ COMPILE_ARGS = ["-O3", "-std=c++17", "-fopenmp"]
 LINK_ARGS = ["-fopenmp"]
 DEFINE_MACROS = [
     ("NPY_NO_DEPRECATED_API", "NPY_1_7_API_VERSION"),
-    ("BOOST_DYNAMIC_BITSET_DONT_USE_FRIENDS", None),
 ]
 
 architecture = os.environ.get("FQ_ARCH")

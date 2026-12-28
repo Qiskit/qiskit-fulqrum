@@ -13,8 +13,8 @@
  */
 #pragma once
 
+#include "dynamic_bitset.hpp"
 #include "subspace.hpp"
-#include <boost/dynamic_bitset.hpp>
 #include <cstddef>
 #include <random>
 #include <utility>
@@ -24,7 +24,7 @@
 #include "qiskit/addon/sqd/postselection.hpp"
 #include "qiskit/addon/sqd/subsampling.hpp"
 
-using bitset_t = boost::dynamic_bitset<std::size_t>;
+using bitset_t = DynamicBitset<std::size_t>;
 using bitvec_t = std::vector<bitset_t>;
 using wvec_t = std::vector<double>;
 using matcher_t = Qiskit::addon::sqd::MatchesRightLeftHamming<uint32_t>;

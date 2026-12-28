@@ -40,6 +40,7 @@ add_executable(fulqrum_tests
     test/test_gpu_kernel_build_formats.cpp
     test/test_gpu_kernel_formats.cpp
     test/test_checked_size.cpp
+    test/test_dynamic_bitset.cpp
 )
 target_include_directories(fulqrum_tests PRIVATE third-party/doctest/doctest)
 target_link_libraries(fulqrum_tests

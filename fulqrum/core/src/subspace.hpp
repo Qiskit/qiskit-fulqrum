@@ -14,11 +14,11 @@
 #pragma once
 #include "bitset_hashmap.hpp"
 #include "constants.hpp"
+#include "dynamic_bitset.hpp"
 #include "key_position_table.hpp"
 #include "key_words.hpp"
 #include <algorithm>
 #include <array>
-#include <boost/dynamic_bitset.hpp>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -274,7 +274,7 @@ typedef struct Subspace
                     bits.num_blocks(),
                     bits.m_bits.data());
         std::string text;
-        boost::to_string(bits, text);
+        to_string(bits, text);
         return text;
     }
 

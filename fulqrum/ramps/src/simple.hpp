@@ -12,7 +12,7 @@
  * that they have been altered from the originals.
  */
 #pragma once
-#include <boost/dynamic_bitset.hpp>
+#include "../../core/src/dynamic_bitset.hpp"
 #include <complex>
 #include <cstdlib>
 #include <iostream>
@@ -82,7 +82,7 @@ double simple_restricted(const QubitOperator& oper,
     double col_energy = 0;
     double energy_amp = 0;
 
-    boost::dynamic_bitset<std::size_t> col_vec;
+    DynamicBitset<std::size_t> col_vec;
     const std::vector<width_t>* group_inds;
     std::size_t* col_ptr;
     std::size_t* out_col_ptr;
@@ -95,7 +95,7 @@ double simple_restricted(const QubitOperator& oper,
 
     struct Candidate
     {
-        boost::dynamic_bitset<std::size_t> col_vec;
+        DynamicBitset<std::size_t> col_vec;
         std::size_t restricted_row;
         double est_delta;
         double next_prefactor;
@@ -124,7 +124,7 @@ double simple_restricted(const QubitOperator& oper,
                                      energy_amp) schedule(guided)
         for(kk = 0; kk < current_rows.size(); kk++)
         {
-            const boost::dynamic_bitset<size_t>& row = input_bitsets[current_rows[kk]].first;
+            const DynamicBitset<size_t>& row = input_bitsets[current_rows[kk]].first;
             std::vector<uint8_t> row_set_bits(row.size(), 0);
             std::vector<Candidate> row_candidates;
             bitset_to_bitvec(row, row_set_bits);

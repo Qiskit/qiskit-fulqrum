@@ -22,7 +22,7 @@ from collections.abc import Iterable
 from ..exceptions import FulqrumError
 
 from .qubit_operator cimport QubitOperator
-from .constants cimport width_t
+from .constants cimport width_t, MAX_WIDTH
 from .constants import np_width_t
 
 include "includes/bitset_utils_header.pxi"
@@ -30,10 +30,12 @@ include "includes/bitset_hashmap_header.pxi"
 
 
 cdef class Bitset:
-    """Bitset wrapper for Boost dynamic_bitset
+    """Bitset wrapper for DynamicBitset
     """
     def __cinit__(self, str bitstring = ''):
         cdef string temp = bitstring
+        if temp.size() > MAX_WIDTH:
+            raise FulqrumError(f"bit-string length must be <= {MAX_WIDTH}")
         self.bits = bitset_t(temp, 0, temp.size())
 
     def __dealloc__(self):
@@ -63,9 +65,9 @@ cdef class Bitset:
         cdef size_t size = self.bits.size()
         if idx < 0:
             idx += size
-        if idx < 0 or idx > <np.int64_t>(size - 1):
+        if idx < 0 or idx > <width_t>(size - 1):
             raise FulqrumError("Index out of range")
-        return self.bits[idx]
+        return self.bits[<width_t>idx]
 
     def __eq__(self, Bitset other):
         return self.bits == other.bits
@@ -156,7 +158,7 @@ cdef class Bitset:
         return self.bits.find_first()
 
 
-    def find_next(self, size_t pos=0):
+    def find_next(self, width_t pos=0):
         """Finds next set bit with index > pos
 
         Parameters:
