@@ -507,13 +507,11 @@ cdef class QubitOperator():
         return out
 
     def multiply(self, QubitOperator other):
-        """Operator product of two QubitOperators.
+        """Multiply two ``QubitOperator`` objects. This method is not implemented.
 
-        Note:
-            Not implemented yet. To build a product of operators, construct
-            it at the `fulqrum.core.fermi_operator.FermionicOperator` level
-            (which supports ``multiply`` / ``@``) and then apply
-            ``extended_jw_transformation``.
+        To build a product of operators, multiply them as ``FermionicOperator``
+        objects, which support ``multiply`` and ``@``, and then call
+        ``extended_jw_transformation()`` on the product.
 
         Raises:
             NotImplementedError: Always.
@@ -525,7 +523,7 @@ cdef class QubitOperator():
         )
 
     def __matmul__(self, QubitOperator other):
-        """Operator product ``self @ other`` (see :meth:`multiply`)."""
+        """Multiply two ``QubitOperator`` objects, as :meth:`multiply` does."""
         return self.multiply(other)
 
     @cython.boundscheck(False)

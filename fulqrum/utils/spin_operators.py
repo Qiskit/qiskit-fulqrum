@@ -10,37 +10,35 @@
 # copyright notice, and modified files need to carry a notice indicating
 # that they have been altered from the originals.
 
-"""Spin operators for imposing spin constraints in SQD calculations.
+"""Spin operators and spin penalties.
 
-Inspired by PySCF's ``fci.addons.fix_spin_``.
+The functions in this module build the spin operators ``S_z``, ``S_+``, ``S_-``, and
+``S^2``, and add a spin penalty to a Hamiltonian, so that an eigensolver finds the
+lowest state with a target total spin ``s``. The penalty is the penalty of the
+``fci.addons.fix_spin_`` function of PySCF:
 
-Two penalty regimes are supported, matching PySCF:
+* The linear penalty ``lam * (S^2 - s(s+1))``, when ``s`` is the lowest spin of the
+  electron sector, ``|num_a - num_b| / 2``.
+* The quadratic penalty ``lam * (S^2 - s(s+1))^2``, for any other target spin.
 
-* Linear: H + lambda * (S^2 - s(s+1)).
-* Quadratic: H + lambda * (S^2 - s(s+1))^2.
+Three functions build the penalized Hamiltonian:
 
-The penalized operator can be built in either of the two forms used for
-eigensolving in Fulqrum:
+* :func:`make_spin_penalized_fermionic_op` returns a ``FermionicOperator``.
+* :func:`make_spin_penalized_operator` returns a
+  ``scipy.sparse.linalg.LinearOperator`` that applies ``H`` and ``S^2`` after their
+  projection onto a subspace.
+* :func:`make_spin_penalized_csr` returns a ``scipy.sparse`` CSR matrix.
 
-* ``make_spin_penalized_operator`` returns a
-  ``scipy.sparse.linalg.LinearOperator`` (applies ``S^2`` twice
-  for the quadratic case, so no operator squaring is needed). Both
-  ``SubspaceHamiltonian`` and
-  its ``to_csr_linearoperator_fast()`` CSR form work.
-* ``make_spin_penalized_csr`` returns an explicit ``scipy.sparse`` CSR matrix;
-  in the quadratic case it squares the ``S^2`` matrix.
+In a subspace that is closed under ``S^2``, such as a full electron sector, the three
+functions give the same operator. In a truncated subspace, the three functions give
+the same linear penalty, but different quadratic penalties.
+:func:`make_spin_penalized_fermionic_op` squares ``S^2`` before the projection onto
+the subspace. :func:`make_spin_penalized_operator` and
+:func:`make_spin_penalized_csr` square ``S^2`` after the projection, as PySCF does in
+a selected configuration interaction calculation.
 
-In a subspace closed under ``S^2``, such as a full electron sector, these and
-``make_spin_penalized_fermionic_op`` give the same operator. In a truncated
-subspace the quadratic penalties differ: ``make_spin_penalized_fermionic_op``
-squares ``S^2`` before the projection, so it also penalizes the part of ``S^2``
-that leaves the subspace, while the ``LinearOperator`` and CSR forms square
-the projected ``S^2``, as PySCF's ``fix_spin_`` does for a selected CI. The
-linear penalties agree in any subspace.
-
-``target_s=None`` (the default) targets the lowest spin of the electron
-sector, ``|num_a - num_b| / 2``. ``spin_penalty_expectations`` gives ``<S^2>``
-and ``<H>`` of a penalized eigenvector.
+The function :func:`spin_penalty_expectations` returns ``<S^2>`` and ``<H>`` of an
+eigenvector of a penalized Hamiltonian.
 """
 
 import numpy as np
@@ -53,15 +51,15 @@ from ..core.fermi_operator import FermionicOperator
 def s_z_fermionic_op(num_orbitals):
     """Build the ``S_z`` operator on ``2 * num_orbitals`` modes.
 
-    The alpha (spin-up) orbitals are modes ``0`` to ``num_orbitals - 1``, and the beta
-    (spin-down) orbitals are the next ``num_orbitals`` modes, as in the operators from
-    ``integrals_to_fq_fermionic_op``.
+    The alpha (spin-up) orbitals are the modes ``0`` to ``num_orbitals - 1``, and the
+    beta (spin-down) orbitals are the next ``num_orbitals`` modes. The operators that
+    ``integrals_to_fq_fermionic_op`` returns use the same order.
 
     Parameters:
         num_orbitals (int): Number of spatial orbitals ``N``.
 
     Returns:
-        FermionicOperator: ``S_z = (N_alpha - N_beta) / 2``.
+        FermionicOperator: The operator ``S_z = (N_alpha - N_beta) / 2``.
     """
     n = num_orbitals
     terms = [("1", [p], 0.5) for p in range(n)]  # + 1/2 n_{pa}
@@ -72,13 +70,14 @@ def s_z_fermionic_op(num_orbitals):
 def s_plus_fermionic_op(num_orbitals):
     """Build the spin-raising operator ``S_+`` on ``2 * num_orbitals`` modes.
 
+    The alpha orbitals come first, as in :func:`s_z_fermionic_op`.
+
     Parameters:
-        num_orbitals (int): Number of spatial orbitals ``N``; the alpha orbitals come
-            first, as in :func:`s_z_fermionic_op`.
+        num_orbitals (int): Number of spatial orbitals ``N``.
 
     Returns:
-        FermionicOperator: ``S_+``, the sum over orbitals ``p`` of
-        ``a^dagger_{p, alpha} a_{p, beta}``.
+        FermionicOperator: The operator ``S_+``, which is the sum over the orbitals
+        ``p`` of ``a^dagger_{p, alpha} a_{p, beta}``.
     """
     n = num_orbitals
     return FermionicOperator(2 * n, [("+-", [p, p + n], 1.0) for p in range(n)])
@@ -87,13 +86,14 @@ def s_plus_fermionic_op(num_orbitals):
 def s_minus_fermionic_op(num_orbitals):
     """Build the spin-lowering operator ``S_-`` on ``2 * num_orbitals`` modes.
 
+    The alpha orbitals come first, as in :func:`s_z_fermionic_op`.
+
     Parameters:
-        num_orbitals (int): Number of spatial orbitals ``N``; the alpha orbitals come
-            first, as in :func:`s_z_fermionic_op`.
+        num_orbitals (int): Number of spatial orbitals ``N``.
 
     Returns:
-        FermionicOperator: ``S_-``, the sum over orbitals ``p`` of
-        ``a^dagger_{p, beta} a_{p, alpha}``.
+        FermionicOperator: The operator ``S_-``, which is the sum over the orbitals
+        ``p`` of ``a^dagger_{p, beta} a_{p, alpha}``.
     """
     n = num_orbitals
     return FermionicOperator(2 * n, [("+-", [p + n, p], 1.0) for p in range(n)])
@@ -102,15 +102,15 @@ def s_minus_fermionic_op(num_orbitals):
 def s_squared_fermionic_op(num_orbitals):
     """Build the total-spin operator ``S^2`` on ``2 * num_orbitals`` modes.
 
-    Its eigenvalues are ``s(s+1)`` for total spin ``s``. :func:`s_squared_qubit_op`
-    gives it after the extended Jordan-Wigner transformation.
+    The eigenvalues of ``S^2`` are ``s(s+1)``, for the total spin ``s``. The alpha
+    orbitals come first, as in :func:`s_z_fermionic_op`. To get ``S^2`` after the
+    extended Jordan-Wigner transformation, use :func:`s_squared_qubit_op`.
 
     Parameters:
-        num_orbitals (int): Number of spatial orbitals ``N``; the alpha orbitals come
-            first, as in :func:`s_z_fermionic_op`.
+        num_orbitals (int): Number of spatial orbitals ``N``.
 
     Returns:
-        FermionicOperator: ``S^2 = S_- S_+ + S_z^2 + S_z``.
+        FermionicOperator: The operator ``S^2 = S_- S_+ + S_z^2 + S_z``.
     """
     s_z = s_z_fermionic_op(num_orbitals)
     s_plus = s_plus_fermionic_op(num_orbitals)
@@ -119,15 +119,19 @@ def s_squared_fermionic_op(num_orbitals):
 
 
 def s_squared_qubit_op(num_orbitals, operator_type=2):
-    """Build the ``S^2`` qubit operator on ``2 * num_orbitals`` modes.
+    """Build the ``S^2`` operator as a ``QubitOperator`` on ``2 * num_orbitals`` qubits.
+
+    The operator is :func:`s_squared_fermionic_op` after the extended Jordan-Wigner
+    transformation. To project the operator onto a subspace, use
+    ``SubspaceHamiltonian``.
 
     Parameters:
         num_orbitals (int): Number of spatial orbitals ``N``.
-        operator_type (int): Fulqrum operator type, 1 or 2. Both give the same
-            matrix on a subspace; the GPU operators need type 2 (the default).
+        operator_type (int): Fulqrum operator type, ``1`` or ``2``. Both types give the
+            same matrix on a subspace. The GPU operators need type ``2``, the default.
 
     Returns:
-        QubitOperator: ``S^2`` after the extended Jordan-Wigner transformation.
+        QubitOperator: The ``S^2`` operator.
     """
     op = s_squared_fermionic_op(num_orbitals).extended_jw_transformation()
     op.set_type(operator_type)
@@ -142,23 +146,29 @@ def make_spin_penalized_fermionic_op(
     target_s=None,
     lam=0.2,
 ):
-    """Build a spin-penalized Hamiltonian as a single ``FermionicOperator``.
+    """Add a spin penalty to a Hamiltonian, as a single ``FermionicOperator``.
 
-    In a truncated subspace, its quadratic penalty is not the one of
-    ``make_spin_penalized_operator`` and PySCF; see the module notes.
+    The penalty is linear when ``target_s`` is the lowest spin of the electron sector,
+    and quadratic otherwise, as :func:`use_quadratic_penalty` describes. In a
+    truncated subspace, the quadratic penalty of this function differs from the
+    quadratic penalty of :func:`make_spin_penalized_operator` and PySCF, because this
+    function squares ``S^2`` before the projection onto the subspace. For a quadratic
+    penalty in a truncated subspace, use :func:`make_spin_penalized_operator`.
 
     Parameters:
-        hamiltonian (FermionicOperator): Hamiltonian.
+        hamiltonian (FermionicOperator): The Hamiltonian.
         num_orbitals (int): Number of spatial orbitals ``N``.
         num_a (int): Number of spin-up (alpha) electrons.
         num_b (int): Number of spin-down (beta) electrons.
-        target_s (float or None): Target total spin quantum number ``s``. ``None``
-            (default) targets the lowest spin of the sector,
-            ``s = |num_a - num_b| / 2``, which uses the linear penalty.
-        lam (float): Penalty weight ``lambda``. Defaults to ``0.2``.
+        target_s (float or None): Target total spin ``s``. The default, ``None``,
+            targets the lowest spin of the sector, ``|num_a - num_b| / 2``, with the
+            linear penalty.
+        lam (float): Penalty weight ``lambda``, in the energy units of the
+            Hamiltonian. Defaults to ``0.2``.
 
     Returns:
-        FermionicOperator: ``hamiltonian + lam * P(S^2)``.
+        FermionicOperator: The operator ``hamiltonian + lam * (S^2 - s(s+1))``, or
+        ``hamiltonian + lam * (S^2 - s(s+1))^2`` for the quadratic penalty.
     """
     target_s = _target_spin(num_a, num_b, target_s)
     num_qubits = 2 * num_orbitals
@@ -171,17 +181,22 @@ def make_spin_penalized_fermionic_op(
 
 
 def use_quadratic_penalty(num_a, num_b, target_s):
-    r"""Decide whether the quadratic spin penalty is required.
+    """Return whether a target spin uses the quadratic spin penalty.
 
-    Mirrors PySCF's ``fix_spin`` logic.
+    The linear penalty ``lam * (S^2 - s(s+1))`` raises only the states with a spin
+    higher than ``s``, so the linear penalty applies only when ``s`` is the lowest
+    spin of the electron sector, ``|num_a - num_b| / 2``. Any other target spin uses
+    the quadratic penalty ``lam * (S^2 - s(s+1))^2``. The ``fci.addons.fix_spin``
+    function of PySCF uses the same rule.
 
     Parameters:
         num_a (int): Number of spin-up (alpha) electrons.
         num_b (int): Number of spin-down (beta) electrons.
-        target_s (float): Target total spin quantum number ``s``.
+        target_s (float): Target total spin ``s``.
 
     Returns:
-        bool: ``True`` if the quadratic penalty is required.
+        bool: ``True`` for the quadratic penalty, and ``False`` for the linear
+        penalty.
     """
     sz = abs(num_a - num_b) * 0.5
     ss = target_s * (target_s + 1.0)
@@ -198,25 +213,34 @@ def make_spin_penalized_operator(
     target_s=None,
     lam=0.2,
 ):
-    r"""Compose a spin-penalized Hamiltonian as a ``LinearOperator``.
+    """Add a spin penalty to a projected Hamiltonian, as a ``LinearOperator``.
 
-    Both ``h_operator`` and ``s2_operator`` must be projected onto the *same*
-    subspace and expose a ``matvec`` and a matching ``shape``.
+    The operator applies ``h_operator`` and ``s2_operator`` separately, and applies
+    ``s2_operator`` twice for the quadratic penalty. The quadratic penalty therefore
+    squares ``S^2`` after the projection onto the subspace, as PySCF does in a
+    selected configuration interaction calculation. For a quadratic penalty in a
+    truncated subspace, use this function.
 
     Parameters:
-        h_operator: Projected molecular Hamiltonian (has ``matvec`` / ``shape``).
-        s2_operator: Projected ``S^2`` operator on the same subspace.
+        h_operator: The Hamiltonian, projected onto a subspace. Any operator with a
+            ``matvec`` method and a ``shape`` works, for example a
+            ``SubspaceHamiltonian`` or its sparse-matrix form from
+            ``to_csr_linearoperator_fast()``.
+        s2_operator: The ``S^2`` operator, projected onto the same subspace.
         num_a (int): Number of spin-up (alpha) electrons.
         num_b (int): Number of spin-down (beta) electrons.
-        target_s (float or None): Target total spin quantum number ``s``; ``None``
-            (default) is the lowest spin of the sector (e.g. ``0`` for a
-            singlet, ``0.5`` doublet, ``1`` triplet).
-        lam (float): Penalty weight. Defaults to ``0.2`` (the
-            value used in arXiv:2411.04827; PySCF's ``fix_spin_`` uses 0.1-0.2).
-            A higher value enforces the constraint more strongly.
+        target_s (float or None): Target total spin ``s``, for example ``0`` for a
+            singlet, ``0.5`` for a doublet, or ``1`` for a triplet. The default,
+            ``None``, targets the lowest spin of the sector, ``|num_a - num_b| / 2``.
+        lam (float): Penalty weight ``lambda``, in the energy units of the
+            Hamiltonian. Defaults to ``0.2``. A higher weight imposes the spin more
+            strongly.
 
     Returns:
-        scipy.sparse.linalg.LinearOperator: The spin-penalized operator.
+        scipy.sparse.linalg.LinearOperator: The penalized Hamiltonian.
+
+    Raises:
+        ValueError: ``h_operator`` and ``s2_operator`` have different shapes.
     """
     target_s = _target_spin(num_a, num_b, target_s)
     if h_operator.shape != s2_operator.shape:
@@ -256,27 +280,32 @@ def make_spin_penalized_csr(
     target_s=None,
     lam=0.2,
 ):
-    """Build a spin-penalized Hamiltonian as an explicit CSR matrix.
+    """Add a spin penalty to a projected Hamiltonian, as a sparse matrix.
 
-    The explicit form of ``make_spin_penalized_operator``: ``H + lam * (S^2 - ss)``
-    (linear) or ``H + lam * (S^2 - ss)^2`` (quadratic), on the subspace of both
-    matrices. The quadratic form squares the ``S^2`` matrix, which can fill in
-    many more entries than ``S^2`` itself; the matrix-free
-    ``make_spin_penalized_operator`` avoids that.
+    This function is the explicit form of :func:`make_spin_penalized_operator`. For
+    the quadratic penalty, this function squares the ``S^2`` matrix, which can have
+    many more nonzero entries than ``S^2``. The matrix-free
+    :func:`make_spin_penalized_operator` does not form this product.
 
     Parameters:
-        h_csr: Projected Hamiltonian, a ``scipy.sparse`` matrix or a Fulqrum
-            ``CSRLinearOperator`` (``SubspaceHamiltonian.to_csr_linearoperator()``).
-        s2_csr: Projected ``S^2`` on the same subspace, in the same form.
+        h_csr: The Hamiltonian, projected onto a subspace, as a ``scipy.sparse``
+            matrix or a Fulqrum ``CSRLinearOperator``, for example from
+            ``SubspaceHamiltonian.to_csr_linearoperator()``.
+        s2_csr: The ``S^2`` operator, projected onto the same subspace, in the same
+            form.
         num_a (int): Number of spin-up (alpha) electrons.
         num_b (int): Number of spin-down (beta) electrons.
-        target_s (float or None): Target total spin quantum number ``s``. ``None``
-            (default) targets the lowest spin of the sector,
-            ``s = |num_a - num_b| / 2``, which uses the linear penalty.
-        lam (float): Penalty weight ``lambda``. Defaults to ``0.2``.
+        target_s (float or None): Target total spin ``s``. The default, ``None``,
+            targets the lowest spin of the sector, ``|num_a - num_b| / 2``, with the
+            linear penalty.
+        lam (float): Penalty weight ``lambda``, in the energy units of the
+            Hamiltonian. Defaults to ``0.2``.
 
     Returns:
-        scipy.sparse.csr_matrix: The penalized matrix.
+        scipy.sparse.csr_matrix: The penalized Hamiltonian.
+
+    Raises:
+        ValueError: ``h_csr`` and ``s2_csr`` have different shapes.
     """
     target_s = _target_spin(num_a, num_b, target_s)
     # Accept either a raw scipy sparse matrix or a Fulqrum CSRLinearOperator.
@@ -299,7 +328,7 @@ def make_spin_penalized_csr(
 
 
 def _target_spin(num_a, num_b, target_s):
-    """The target spin: the given one, or the lowest spin of the sector."""
+    """Return the given target spin, or the lowest spin of the sector."""
     return abs(num_a - num_b) * 0.5 if target_s is None else target_s
 
 
@@ -312,29 +341,32 @@ def spin_penalty_expectations(
     target_s=None,
     lam=0.2,
 ):
-    r"""``<S^2>`` and ``<H>`` of an eigenvector of a spin-penalized Hamiltonian.
+    """Return ``<S^2>`` and ``<H>`` of an eigenvector of a penalized Hamiltonian.
 
-    The eigenvalue of ``H + lam * P`` (``P`` the linear or quadratic penalty, as
-    in ``make_spin_penalized_operator``) is not the energy; this returns
-    ``<S^2>`` and ``<H> = eigenvalue - lam * <P>`` of the eigenvector.
+    The eigenvalue of a penalized Hamiltonian ``H + lam * P``, where ``P`` is the
+    linear or quadratic penalty, includes the penalty. This function returns
+    ``<S^2>`` of the eigenvector, and ``<H> = eigenvalue - lam * <P>``.
 
-    ``P`` is computed with the projected ``S^2``. So ``<H>`` is exact for the
-    linear penalty, and for the quadratic penalty of ``make_spin_penalized_operator``
-    and ``make_spin_penalized_csr``. With the quadratic penalty of
-    ``make_spin_penalized_fermionic_op``, it is exact only in a subspace closed
-    under ``S^2``, such as a full electron sector.
+    The function computes ``<P>`` with ``S^2`` projected onto the subspace. The value
+    of ``<H>`` is therefore exact for the linear penalty, and for the quadratic
+    penalty of :func:`make_spin_penalized_operator` and
+    :func:`make_spin_penalized_csr`. For the quadratic penalty of
+    :func:`make_spin_penalized_fermionic_op`, the value is exact only in a subspace
+    that is closed under ``S^2``, such as a full electron sector.
 
     Parameters:
-        eigenvalue (float): Eigenvalue of the penalized operator for ``vector``.
-        vector (ndarray): The eigenvector, in the order of ``subspace``.
-        subspace (Subspace): The alpha x beta subspace of the calculation.
+        eigenvalue (float): Eigenvalue of the penalized Hamiltonian for ``vector``.
+        vector (ndarray): The eigenvector, in the order of the determinants of
+            ``subspace``.
+        subspace (Subspace): The subspace of the calculation.
         num_a (int): Number of spin-up (alpha) electrons.
         num_b (int): Number of spin-down (beta) electrons.
-        target_s (float or None): Target spin; ``None`` is the lowest spin of the sector.
-        lam (float): Penalty weight ``lambda``. Defaults to ``0.2``.
+        target_s (float or None): Target total spin ``s`` of the penalty. The
+            default, ``None``, targets the lowest spin of the sector.
+        lam (float): Penalty weight ``lambda`` of the penalty. Defaults to ``0.2``.
 
     Returns:
-        dict: ``{"s2": <S^2>, "energy": <H>}``.
+        dict: The dictionary ``{"s2": <S^2>, "energy": <H>}``.
     """
     from ..core.linear_operator import SubspaceHamiltonian
 

@@ -47,6 +47,8 @@ use them.
 SQD helpers
 -----------
 
+Helper functions that build the alpha and beta strings of an SQD subspace.
+
 .. autosummary::
    :toctree: ../stubs/
 
