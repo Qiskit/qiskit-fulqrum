@@ -18,6 +18,7 @@
  *
  */
 
+#include "constants.hpp"
 #include <algorithm>
 #include <cassert>
 #include <climits>
@@ -30,7 +31,6 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#include "constants.hpp"
 
 template <typename Block = std::size_t, typename Width = width_t>
 class DynamicBitset
@@ -740,8 +740,8 @@ private:
 };
 
 template <typename Block, typename Width>
-constexpr typename DynamicBitset<Block, Width>::size_type DynamicBitset<Block, Width>::bits_per_block;
-
+constexpr
+    typename DynamicBitset<Block, Width>::size_type DynamicBitset<Block, Width>::bits_per_block;
 
 template <typename Block, typename Width>
 constexpr typename DynamicBitset<Block, Width>::size_type DynamicBitset<Block, Width>::npos;
