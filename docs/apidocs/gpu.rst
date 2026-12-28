@@ -23,6 +23,20 @@ For subspaces built as ``fq.Subspace([alpha_strs, beta_strs])``.
    DistributedMPIGPUHamiltonian
    TileGPUResidentHamiltonian
 
+Spin penalties
+--------------
+
+The ``spin_penalty`` argument of ``GPUHamiltonian`` and
+``DistributedMPIGPUHamiltonian`` adds the linear spin penalty
+``lam * (S^2 - s(s+1))``, where ``s`` is the lowest spin of the electron sector. The
+guide :doc:`Target a spin state with a spin penalty </spin_penalties>` shows how to
+use it.
+
+.. autosummary::
+   :toctree: ../stubs/
+
+   spin_penalty_expectations
+
 Hamiltonians on full-length determinant (full-strs) lists
 ---------------------------------------------------------
 

@@ -86,11 +86,12 @@ class GPUHamiltonian(LinearOperator):
         threads_per_block: CUDA threads per kernel block; defaults to 256.
         verbose: Emit a DEBUG log describing wrapper construction. Configure
             the GPU logger at DEBUG level to display it.
-        spin_penalty: Optional weight ``lam``. The operator becomes
-            ``H + lam * (S^2 - s(s+1))`` for the lowest spin of the sector,
-            ``s = |N_alpha - N_beta| / 2`` (PySCF's linear ``fix_spin_``).
-            ``spin_penalty_expectations`` gives ``<S^2>`` and ``<H>`` of an
-            eigenvector.
+        spin_penalty: Weight ``lam`` of a linear spin penalty, or ``None``, the
+            default, for no penalty. With a weight, the operator is
+            ``H + lam * (S^2 - s(s+1))``, where ``s = |N_alpha - N_beta| / 2`` is the
+            lowest spin of the electron sector. This penalty is the linear penalty of
+            the ``fci.addons.fix_spin_`` function of PySCF. To get ``<S^2>`` and
+            ``<H>`` of an eigenvector, use :meth:`spin_penalty_expectations`.
 
     Raises:
         NotImplementedError: The Hamiltonian has complex values.
@@ -187,14 +188,15 @@ class GPUHamiltonian(LinearOperator):
             )
 
     def spin_penalty_expectations(self, eigenvalue, vector) -> dict:
-        """``<S^2>`` and ``<H>`` of an eigenvector.
+        """Return ``<S^2>`` and ``<H>`` of an eigenvector of this operator.
 
         Args:
             eigenvalue: Eigenvalue of this operator for ``vector``.
             vector: The eigenvector.
 
         Returns:
-            ``{"s2", "energy"}``.
+            The dictionary ``{"s2": <S^2>, "energy": <H>}``, as
+            ``fulqrum.utils.spin_penalty_expectations`` returns.
 
         Raises:
             ValueError: The operator was built without ``spin_penalty``.

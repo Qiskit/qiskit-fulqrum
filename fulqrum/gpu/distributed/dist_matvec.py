@@ -107,11 +107,12 @@ def DistributedMPIGPUHamiltonian(
     Args:
         hsub: Real type-2 ``SubspaceHamiltonian`` on the half-string product.
         layout: Must be ``"tile_resident"`` (default).
-        spin_penalty: Optional weight ``lam``. The operator becomes
-            ``H + lam * (S^2 - s(s+1))`` for the lowest spin of the sector,
-            ``s = |N_alpha - N_beta| / 2``. Pass the returned operator to
-            ``fulqrum.gpu.spin_penalty_expectations`` for ``<S^2>`` and ``<H>``
-            of an eigenvector.
+        spin_penalty: Weight ``lam`` of a linear spin penalty, or ``None``, the
+            default, for no penalty. With a weight, the operator is
+            ``H + lam * (S^2 - s(s+1))``, where ``s = |N_alpha - N_beta| / 2`` is the
+            lowest spin of the electron sector. To get ``<S^2>`` and ``<H>`` of an
+            eigenvector, pass the returned operator to
+            :func:`fulqrum.gpu.spin_penalty_expectations`.
         **kwargs: Optional constructor settings listed below. Other keyword
             names raise TypeError. Sector strings are supplied from ``hsub``.
 

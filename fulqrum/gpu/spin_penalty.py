@@ -12,13 +12,14 @@
 
 """The ``spin_penalty`` option of the GPU Hamiltonians.
 
-``spin_penalty=lam`` turns the operator of a ``SubspaceHamiltonian`` into
-``H + lam * (S^2 - s(s+1))`` for the lowest spin of its electron sector,
-``s = |N_alpha - N_beta| / 2``: PySCF's linear ``fix_spin_`` penalty. The penalty
-comes from ``fulqrum.utils.make_spin_penalized_fermionic_op``, so the CPU and GPU
-operators are the same. Higher spins of a sector need the quadratic penalty,
-which is four-body and available on the CPU only. The operator keeps every
-constant, so its eigenvalues are those of ``H + lam * (S^2 - s(s+1))``.
+With ``spin_penalty=lam``, a GPU Hamiltonian applies ``H + lam * (S^2 - s(s+1))``,
+where ``s = |N_alpha - N_beta| / 2`` is the lowest spin of the electron sector. This
+penalty is the linear penalty of the ``fci.addons.fix_spin_`` function of PySCF. The
+penalty comes from ``fulqrum.utils.make_spin_penalized_fermionic_op``, so the CPU and
+GPU operators are the same. A higher target spin needs the quadratic penalty, which
+has four-body terms, and which only the CPU operators support. The operator keeps
+every constant, so its eigenvalues are the eigenvalues of
+``H + lam * (S^2 - s(s+1))``.
 """
 
 import numpy as np
@@ -31,20 +32,23 @@ def _sector(subspace):
 
 
 def penalized_hamiltonian(hsub, lam, target_s=None):
-    """``hsub``'s operator plus ``lam * (S^2 - s(s+1))`` on the same subspace.
+    """Return the operator of ``hsub`` plus ``lam * (S^2 - s(s+1))``, on its subspace.
 
     Parameters:
-        hsub (SubspaceHamiltonian): Type-2 Hamiltonian on an alpha x beta subspace.
+        hsub (SubspaceHamiltonian): Type-2 Hamiltonian on a subspace of alpha and beta
+            strings.
         lam (float): Penalty weight.
-        target_s (float or None): Target spin; ``None`` (default) is the lowest
-            spin of the sector. A target that needs the quadratic penalty raises.
+        target_s (float or None): Target total spin ``s``. The default, ``None``,
+            targets the lowest spin of the sector. A target spin that needs the
+            quadratic penalty raises an error.
 
     Returns:
-        tuple: ``(penalized, sector)``: a type-2 ``SubspaceHamiltonian`` with
-        ``hsub``'s constant and the penalty's, and ``(N_alpha, N_beta)``.
+        tuple: The penalized Hamiltonian, as a type-2 ``SubspaceHamiltonian`` that
+        includes the constants of ``hsub`` and of the penalty, and the sector
+        ``(N_alpha, N_beta)``.
 
     Raises:
-        ValueError: The target needs the quadratic penalty.
+        ValueError: The target spin needs the quadratic penalty.
     """
     from ..core.fermi_operator import FermionicOperator  # noqa: PLC0415
     from ..core.linear_operator import SubspaceHamiltonian  # noqa: PLC0415
@@ -80,18 +84,23 @@ def penalized_hamiltonian(hsub, lam, target_s=None):
 
 
 def spin_penalty_expectations(ham, eigenvalue, vector):
-    """``<S^2>`` and ``<H>`` of an eigenvector of a ``spin_penalty`` GPU operator.
+    """Return ``<S^2>`` and ``<H>`` of an eigenvector of a penalized GPU Hamiltonian.
 
     Parameters:
-        ham: A ``GPUHamiltonian``, or an operator from ``DistributedMPIGPUHamiltonian``,
-            built with ``spin_penalty``.
+        ham: A ``GPUHamiltonian``, or an operator from
+            ``DistributedMPIGPUHamiltonian``, built with ``spin_penalty``.
         eigenvalue (float): Eigenvalue of ``ham`` for ``vector``.
-        vector (ndarray): The eigenvector: the whole vector for ``GPUHamiltonian``, this
-            rank's local vector for a distributed operator.
+        vector (ndarray): The eigenvector. For a ``GPUHamiltonian``, pass the whole
+            vector. For a distributed operator, pass the part of the vector on this
+            rank.
 
     Returns:
-        dict: ``{"s2", "energy"}``, as ``fulqrum.utils.spin_penalty_expectations``;
-        the same on every rank.
+        dict: The dictionary ``{"s2": <S^2>, "energy": <H>}``, as
+        ``fulqrum.utils.spin_penalty_expectations`` returns. Every rank gets the same
+        values.
+
+    Raises:
+        ValueError: ``ham`` was built without ``spin_penalty``.
     """
     lam = getattr(ham, "spin_penalty", None)
     if not lam:
@@ -112,7 +121,7 @@ def spin_penalty_expectations(ham, eigenvalue, vector):
 
 
 def _distributed_s_squared(ham, vector_local):
-    """<S^2> of a distributed vector, from an S^2 operator on the same ranks.
+    """Return <S^2> of a distributed vector, from an S^2 operator on the same ranks.
 
     The S^2 operator is built on first use and kept on ``ham``.
     """
