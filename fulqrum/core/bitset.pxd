@@ -13,39 +13,40 @@
 from libcpp.string cimport string
 from libcpp.vector cimport vector
 from libcpp cimport bool
+from .constants cimport width_t
 
 cdef extern from "src/dynamic_bitset.hpp":
 
     cdef cppclass DynamicBitset[T]:
         DynamicBitset()
-        DynamicBitset(size_t)
-        DynamicBitset(size_t, size_t)
-        DynamicBitset(string, size_t, size_t)
+        DynamicBitset(width_t)
+        DynamicBitset(width_t, width_t)
+        DynamicBitset(string, width_t, width_t)
 
         vector[T] m_bits
 
         bint operator==(const DynamicBitset&, const DynamicBitset&)
         bint operator!=(const DynamicBitset&, const DynamicBitset&)
-        bint operator[](size_t)
+        bint operator[](width_t)
         bint operator<(const DynamicBitset&, const DynamicBitset&)
         bint operator>(const DynamicBitset&, const DynamicBitset&)
 
-        void resize(size_t)
-        void set(size_t)
-        void reset(size_t)
-        void flip(size_t)
-        size_t find_first()
-        size_t find_next(size_t)
+        void resize(width_t)
+        void set(width_t)
+        void reset(width_t)
+        void flip(width_t)
+        width_t find_first()
+        width_t find_next(width_t)
         void clear()
 
-        size_t size()
-        size_t num_blocks()
-        bint test(size_t)
+        width_t size()
+        width_t num_blocks()
+        bint test(width_t)
         bint empty()
         bint all()
         bint any()
         bint none()
-        size_t count()
+        width_t count()
         void push_back(bool)
 
     # Need to specify type here instead of T
