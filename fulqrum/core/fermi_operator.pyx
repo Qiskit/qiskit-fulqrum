@@ -200,6 +200,33 @@ cdef class FermionicOperator():
             out.oper.terms[kk].coeff *= other
         return out
 
+    def multiply(self, FermionicOperator other):
+        """Return the operator product of two ``FermionicOperator`` objects.
+
+        The product ``self @ other`` can have repeated indices or repeated terms. The
+        extended Jordan-Wigner transformation combines them, and so do the methods
+        ``combine_repeat_indices`` and ``combine_repeat_terms``.
+
+        Parameters:
+            other (FermionicOperator): The operator on the right. It must have the
+                same width as ``self``.
+
+        Returns:
+            FermionicOperator: The product ``self @ other``.
+
+        Raises:
+            FulqrumError: The two operators have different widths.
+        """
+        if self.oper.width != other.oper.width:
+            raise FulqrumError("Operators must have the same width")
+        cdef FermionicOperator out = FermionicOperator(self.oper.width)
+        out.oper = self.oper.multiply(other.oper)
+        return out
+
+    def __matmul__(self, FermionicOperator other):
+        """Return the operator product ``self @ other``, as :meth:`multiply` does."""
+        return self.multiply(other)
+
     @cython.boundscheck(False)
     @cython.wraparound(False)
     def __getitem__(self, key):

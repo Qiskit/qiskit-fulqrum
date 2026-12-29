@@ -44,6 +44,7 @@ As shown below, a typical eigenvalue problem is broken up into three pieces: 1) 
     Operator IO <operator_io.ipynb>
     Subspace Hamiltonians <subspace_hamiltonians.ipynb>
     Loading Molecular data <molecule_loading.ipynb>
+    Target a spin state with a spin penalty <spin_penalties.ipynb>
 
 .. toctree::
     :maxdepth: 1
