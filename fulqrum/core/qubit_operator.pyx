@@ -506,6 +506,26 @@ cdef class QubitOperator():
             out.oper.terms[kk].coeff *= other
         return out
 
+    def multiply(self, QubitOperator other):
+        """Multiply two ``QubitOperator`` objects. This method is not implemented.
+
+        To build a product of operators, multiply them as ``FermionicOperator``
+        objects, which support ``multiply`` and ``@``, and then call
+        ``extended_jw_transformation()`` on the product.
+
+        Raises:
+            NotImplementedError: Always.
+        """
+        raise NotImplementedError(
+            "QubitOperator operator-operator multiplication is not implemented. "
+            "Build the product as a FermionicOperator (which supports `@`) and "
+            "then call `extended_jw_transformation()`."
+        )
+
+    def __matmul__(self, QubitOperator other):
+        """Multiply two ``QubitOperator`` objects, as :meth:`multiply` does."""
+        return self.multiply(other)
+
     @cython.boundscheck(False)
     def __repr__(self):
         cdef size_t idx
