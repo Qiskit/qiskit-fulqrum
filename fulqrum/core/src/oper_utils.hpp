@@ -92,9 +92,7 @@ inline void combine_terms(std::vector<T>& __restrict terms,
         return a.data < b.data;
     };
     // term data equality check
-    auto term_eq = [](const T& a, const T& b) -> bool {
-        return a.data == b.data;
-    };
+    auto term_eq = [](const T& a, const T& b) -> bool { return a.data == b.data; };
 
     std::vector<std::vector<T>> temp_results(num_blocks);
 

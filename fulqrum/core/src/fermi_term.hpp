@@ -247,7 +247,7 @@ inline int collapse_value(unsigned char x)
 inline FermionicTerm deflate_term_indices(const FermionicTerm& term)
 {
     static const std::vector<int> collapsed_values = {
-            1, -1, 5, -1, -1, 2, -1, 6, -1, 5, -1, 1, 6, -1, 2, -1};
+        1, -1, 5, -1, -1, 2, -1, 6, -1, 5, -1, 1, 6, -1, 2, -1};
     const std::size_t num_elems = term.data.size();
     FermionicTerm out_term;
     out_term.data.reserve(num_elems);

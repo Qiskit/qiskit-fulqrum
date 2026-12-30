@@ -237,8 +237,7 @@ inline bool term_is_compat_jw_4flip(const OperatorTerm_t& term, const width_t* _
             }
         }
         const auto [ind, value] = unpack_indval(term.data[pos]);
-        if(ind != ladder_pair[kk] ||
-           (value != OPER_VALUE_PLUS && value != OPER_VALUE_MINUS))
+        if(ind != ladder_pair[kk] || (value != OPER_VALUE_PLUS && value != OPER_VALUE_MINUS))
         {
             return false;
         }
