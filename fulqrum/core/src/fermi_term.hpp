@@ -85,7 +85,7 @@ typedef struct FermionicTerm
             offdiag_structure += (inds[i] + 1) * static_cast<unsigned int>(is_offdiag);
         }
         insertion_sort();
-        set_term_proj_indices_fermi(*this);
+        set_term_proj_indices(*this);
     }
 
     FermionicTerm copy() const
@@ -195,8 +195,7 @@ inline void jw_term(const FermionicTerm_t& fermi_term, OperatorTerm_t& qubit_ter
     // Reserve for case where all elements plus Z-fill between them
     if(num_elems > 0)
     {
-        qubit_term.indices.reserve(unpack_ind(fermi_term.data[0]) + 1);
-        qubit_term.values.reserve(unpack_ind(fermi_term.data[0]) + 1);
+        qubit_term.data.reserve(unpack_ind(fermi_term.data[0]) + 1);
     }
 
     // Start with do_z = 0 since nothing has been done yet
@@ -205,8 +204,7 @@ inline void jw_term(const FermionicTerm_t& fermi_term, OperatorTerm_t& qubit_ter
     {
         const auto [current_ind, current_val] = unpack_indval(fermi_term.data[kk]);
         // Add start element to qubit operator
-        qubit_term.indices.push_back(current_ind);
-        qubit_term.values.push_back(current_val);
+        qubit_term.data.push_back(pack_indval(current_ind, current_val));
         // If a Z term acts on the current value, need to take into account phase factor
         if(do_z)
         {
@@ -220,8 +218,7 @@ inline void jw_term(const FermionicTerm_t& fermi_term, OperatorTerm_t& qubit_ter
         {
             for(width_t jj = current_ind - 1; jj > unpack_ind(fermi_term.data[kk - 1]); jj--)
             {
-                qubit_term.indices.push_back(jj);
-                qubit_term.values.push_back(0);
+                qubit_term.data.push_back(pack_indval(jj, 0));
             }
         }
         // If only one element exists (kk==0) but do_z, add Z operators down to site 0
@@ -229,15 +226,13 @@ inline void jw_term(const FermionicTerm_t& fermi_term, OperatorTerm_t& qubit_ter
         {
             for(int mm = static_cast<int>(current_ind) - 1; mm > -1; mm--)
             {
-                qubit_term.indices.push_back(static_cast<width_t>(mm));
-                qubit_term.values.push_back(0);
+                qubit_term.data.push_back(pack_indval(static_cast<width_t>(mm), 0));
             }
         }
     } // end kk loop
     qubit_term.coeff *= phase;
     // elements are added high to low, so must reverse to get correct order
-    std::reverse(qubit_term.indices.begin(), qubit_term.indices.end());
-    std::reverse(qubit_term.values.begin(), qubit_term.values.end());
+    std::reverse(qubit_term.data.begin(), qubit_term.data.end());
 }
 
 // Converts internal operator code into a deflated index.
@@ -288,6 +283,6 @@ inline FermionicTerm deflate_term_indices(const FermionicTerm& term)
             (current_index + 1) * static_cast<unsigned int>(current_value > 2);
     }
     out_term.coeff = term.coeff;
-    set_term_proj_indices_fermi(out_term);
+    set_term_proj_indices(out_term);
     return out_term;
 }

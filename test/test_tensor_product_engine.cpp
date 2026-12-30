@@ -223,7 +223,8 @@ std::vector<T> reference_matvec(const QubitOperator& off,
             for(std::size_t term = ptrs[group]; term < ptrs[group + 1]; term++)
             {
                 const OperatorTerm_t& t = off.terms[term];
-                accum_element(row, col, t.indices, t.values, t.coeff, t.real_phase, t.indices.size(), value);
+                accum_element(row, col, t.data, t.coeff, t.real_phase,
+                              static_cast<unsigned int>(t.size()), value);
             }
             y[row_index] += value * x[col_index];
         }

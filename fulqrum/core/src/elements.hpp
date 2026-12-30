@@ -16,6 +16,7 @@
 #endif
 #pragma once
 #include "base.hpp"
+#include "packing.hpp"
 #include <boost/dynamic_bitset.hpp>
 #include <complex>
 #include <cstdint>
@@ -47,17 +48,15 @@ const double REAL_OPER_ELEMENTS[28] = {
  *
  * @param row The row bit-string
  * @param col The col bit-string
- * @param pos The positions (qubits) of the non-identity operators in the term
- * @param val The char value for each operator
+ * @param data Packed (index, value) pairs of the non-identity operators in the term
  * @param coeff The complex coefficient of the term in question
- * @param N The length of the pos and val vector, i.e. number of non-ID operators in term
+ * @param N The number of non-ID operators in the term, i.e. length of the data vector
  * @param out The complex number to accumulate to
  */
 template <typename T>
 void accum_element(const boost::dynamic_bitset<std::size_t>& row,
                    const boost::dynamic_bitset<std::size_t>& col,
-                   const std::vector<width_t>& inds,
-                   const std::vector<unsigned char>& val,
+                   const std::vector<width_t>& data,
                    const std::complex<double>& coeff,
                    const int8_t real_phase,
                    const unsigned int N,
@@ -68,7 +67,8 @@ void accum_element(const boost::dynamic_bitset<std::size_t>& row,
     std::size_t offset, row_int, col_int;
     for(kk = 0; kk < N; kk++)
     {
-        pos = inds[kk];
+        const auto [ind, val] = unpack_indval(data[kk]);
+        pos = ind;
         block_num = pos / BITS_PER_BLOCK;
         block_idx = pos % BITS_PER_BLOCK;
         row_int = (row.m_bits[block_num] >> block_idx) & 1;
@@ -76,11 +76,11 @@ void accum_element(const boost::dynamic_bitset<std::size_t>& row,
         offset = 2 * row_int + col_int;
         if constexpr(std::is_same_v<T, double>)
         {
-            temp *= REAL_OPER_ELEMENTS[4 * val[kk] + offset];
+            temp *= REAL_OPER_ELEMENTS[4 * val + offset];
         }
         else
         {
-            temp *= OPER_ELEMENTS[4 * val[kk] + offset];
+            temp *= OPER_ELEMENTS[4 * val + offset];
         }
     } // end for-loop
     // accumulate to output value

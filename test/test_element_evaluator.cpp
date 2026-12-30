@@ -33,11 +33,12 @@ namespace
 KeyBitset column_of(const OperatorTerm_t& term, const KeyBitset& row)
 {
     KeyBitset col = row;
-    for(std::size_t factor = 0; factor < term.indices.size(); factor++)
+    for(std::size_t factor = 0; factor < term.size(); factor++)
     {
-        if(term.values[factor] > OPER_VALUE_PROJ_1)
+        const auto [qubit, value] = unpack_indval(term.data[factor]);
+        if(value > OPER_VALUE_PROJ_1)
         {
-            col.flip(term.indices[factor]);
+            col.flip(qubit);
         }
     }
     return col;
@@ -55,11 +56,10 @@ T reference_element(const OperatorTerm_t& term, const KeyBitset& row)
     T out = 0;
     accum_element(row,
                   column_of(term, row),
-                  term.indices,
-                  term.values,
+                  term.data,
                   term.coeff,
                   term.real_phase,
-                  static_cast<unsigned int>(term.indices.size()),
+                  static_cast<unsigned int>(term.size()),
                   out);
     return out;
 }
@@ -89,11 +89,11 @@ KeyBitset random_row(const width_t width, std::mt19937_64& engine)
 std::vector<KeyWord> flip_mask(const OperatorTerm_t& term, const std::size_t num_words)
 {
     std::vector<KeyWord> flips(num_words, 0);
-    for(std::size_t factor = 0; factor < term.indices.size(); factor++)
+    for(std::size_t factor = 0; factor < term.size(); factor++)
     {
-        if(term.values[factor] > OPER_VALUE_PROJ_1)
+        const auto [qubit, value] = unpack_indval(term.data[factor]);
+        if(value > OPER_VALUE_PROJ_1)
         {
-            const width_t qubit = term.indices[factor];
             flips[qubit / KEY_WORD_BITS] |= KeyWord(1) << (qubit % KEY_WORD_BITS);
         }
     }

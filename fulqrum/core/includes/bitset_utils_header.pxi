@@ -23,8 +23,7 @@ cdef extern from "../src/bitset_utils.hpp":
     void flip_bits(bitset_t& b, const width_t * arr, const width_t size) nogil
 
     void get_column_bitset(bitset_t& col,
-                           const vector[width_t]& pos,
-                           const vector[unsigned char]& val,
+                           const vector[width_t]& data,
                            const width_t N) nogil
 
     width_t bitset_ladder_int(const uint8_t * row,

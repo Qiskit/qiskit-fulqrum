@@ -475,8 +475,11 @@ inline std::size_t count_diag_cross_terms(const QubitOperator& diag_oper,
     for(const auto& term : diag_oper.terms)
     {
         bool has_alpha = false, has_beta = false;
-        for(auto idx : term.indices)
+        for(const auto packed : term.data)
+        {
+            const auto idx = unpack_ind(packed);
             (idx < num_alpha) ? (has_alpha = true) : (has_beta = true);
+        }
         for(auto idx : term.proj_indices)
             (idx < num_alpha) ? (has_alpha = true) : (has_beta = true);
         if(has_alpha && has_beta)
@@ -552,8 +555,11 @@ inline void compute_diag_factors_words(const unsigned long long* __restrict alph
     {
         const auto& term = diag_oper.terms[t];
         bool has_alpha = false, has_beta = false;
-        for(auto idx : term.indices)
+        for(const auto packed : term.data)
+        {
+            const auto idx = unpack_ind(packed);
             (idx < num_alpha) ? (has_alpha = true) : (has_beta = true);
+        }
         for(auto idx : term.proj_indices)
             (idx < num_alpha) ? (has_alpha = true) : (has_beta = true);
 
@@ -569,10 +575,9 @@ inline void compute_diag_factors_words(const unsigned long long* __restrict alph
         {
             CrossTermInfo ct;
             ct.weighted_coeff = term.coeff.real() * static_cast<double>(term.real_phase);
-            for(std::size_t k = 0; k < term.indices.size(); k++)
+            for(std::size_t k = 0; k < term.data.size(); k++)
             {
-                unsigned int idx = term.indices[k];
-                unsigned char v = term.values[k];
+                const auto [idx, v] = unpack_indval(term.data[k]);
                 if(idx < num_alpha)
                 {
                     ct.alpha_part.inds.push_back(idx);
@@ -643,10 +648,11 @@ inline void compute_diag_factors_words(const unsigned long long* __restrict alph
             if(!pass)
                 continue;
             double prod = 1.0;
-            for(std::size_t k = 0; k < term.indices.size(); k++)
+            for(std::size_t k = 0; k < term.data.size(); k++)
             {
-                unsigned int bit = string_bit<WA>(a_bits, term.indices[k]);
-                prod *= REAL_OPER_ELEMENTS[4u * term.values[k] + 3u * bit];
+                const auto [idx, v] = unpack_indval(term.data[k]);
+                unsigned int bit = string_bit<WA>(a_bits, idx);
+                prod *= REAL_OPER_ELEMENTS[4u * v + 3u * bit];
             }
             da += static_cast<double>(term.real_phase) * term.coeff.real() * prod;
         }
@@ -682,10 +688,11 @@ inline void compute_diag_factors_words(const unsigned long long* __restrict alph
             if(!pass)
                 continue;
             double prod = 1.0;
-            for(std::size_t k = 0; k < term.indices.size(); k++)
+            for(std::size_t k = 0; k < term.data.size(); k++)
             {
-                unsigned int bit = string_bit<WB>(b_bits, term.indices[k] - num_alpha);
-                prod *= REAL_OPER_ELEMENTS[4u * term.values[k] + 3u * bit];
+                const auto [idx, v] = unpack_indval(term.data[k]);
+                unsigned int bit = string_bit<WB>(b_bits, idx - num_alpha);
+                prod *= REAL_OPER_ELEMENTS[4u * v + 3u * bit];
             }
             db += static_cast<double>(term.real_phase) * term.coeff.real() * prod;
         }
@@ -747,7 +754,9 @@ inline bool compute_diag_cross_factors(const QubitOperator& diag_oper,
     {
         int a_orb = -1, b_orb = -1;
         bool a_multi = false, b_multi = false;
-        for(auto idx : term.indices)
+        for(const auto packed : term.data)
+        {
+            const auto idx = unpack_ind(packed);
             if(idx < num_alpha)
             {
                 if(a_orb < 0)
@@ -763,6 +772,7 @@ inline bool compute_diag_cross_factors(const QubitOperator& diag_oper,
                 else if(b_orb != q)
                     b_multi = true;
             }
+        }
         for(auto idx : term.proj_indices)
             if(idx < num_alpha)
             {
@@ -804,10 +814,10 @@ inline bool compute_diag_cross_factors(const QubitOperator& diag_oper,
                     b1 = 0.0;
             }
         }
-        for(std::size_t k = 0; k < term.indices.size(); k++)
+        for(std::size_t k = 0; k < term.data.size(); k++)
         {
-            const unsigned char v = term.values[k];
-            if(term.indices[k] < num_alpha)
+            const auto [idx, v] = unpack_indval(term.data[k]);
+            if(idx < num_alpha)
             {
                 a0 *= REAL_OPER_ELEMENTS[4u * v + 3u * 0u];
                 a1 *= REAL_OPER_ELEMENTS[4u * v + 3u * 1u];

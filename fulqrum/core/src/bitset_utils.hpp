@@ -18,6 +18,7 @@
 #include "base.hpp"
 #include "bitset_hashmap.hpp"
 #include "constants.hpp"
+#include "packing.hpp"
 #include <algorithm>
 #include <boost/dynamic_bitset.hpp>
 #include <vector>
@@ -46,13 +47,11 @@ inline void flip_bits(boost::dynamic_bitset<std::size_t>& bitset,
  * Gets the column bitset from an input row bitset and operator term
  *
  * @param col The input row bitset that will be converted to column
- * @param pos Array of indices on which operators act
- * @param val The value representing each operator
+ * @param data Packed (index, value) pairs of the non-identity operators in the term
  * @param N Number of non-ID operators in the term
  */
 inline void get_column_bitset(boost::dynamic_bitset<std::size_t>& col,
-                              const std::vector<width_t>& __restrict pos,
-                              const std::vector<unsigned char>& __restrict val,
+                              const std::vector<width_t>& __restrict data,
                               const width_t N)
 {
     width_t block_num, block_idx;
@@ -60,10 +59,11 @@ inline void get_column_bitset(boost::dynamic_bitset<std::size_t>& col,
     width_t kk;
     for(kk = 0; kk < N; kk++)
     {
-        ind = pos[kk];
+        const auto [idx, val] = unpack_indval(data[kk]);
+        ind = idx;
         block_num = ind / BITS_PER_BLOCK;
         block_idx = ind % BITS_PER_BLOCK;
-        col.m_bits[block_num] = col.m_bits[block_num] ^ (std::size_t(val[kk] > 2) << block_idx);
+        col.m_bits[block_num] = col.m_bits[block_num] ^ (std::size_t(val > 2) << block_idx);
     }
 }
 

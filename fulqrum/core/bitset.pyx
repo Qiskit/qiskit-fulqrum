@@ -205,9 +205,8 @@ cdef class Bitset:
         out.bits = self.bits
         if op.oper.size():
             get_column_bitset(out.bits,
-                              op.oper.terms[0].indices,
-                              op.oper.terms[0].values,
-                              op.oper.terms[0].indices.size())
+                              op.oper.terms[0].data,
+                              op.oper.terms[0].data.size())
         return out
 
 

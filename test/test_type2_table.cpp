@@ -372,10 +372,9 @@ TEST_CASE("Direct groups of a molecular operator hold only ladder operators and 
             CHECK(term.proj_indices.empty());
             CHECK(term.offdiag_weight == 4);
             CHECK(term.real_phase == 1);
-            for(std::size_t k = 0; k < term.indices.size(); k++)
+            for(std::size_t k = 0; k < term.size(); k++)
             {
-                const width_t position = term.indices[k];
-                const unsigned char value = term.values[k];
+                const auto [position, value] = unpack_indval(term.data[k]);
                 const bool is_flip = (position == inds[0] || position == inds[1] ||
                                       position == inds[2] || position == inds[3]);
                 if(is_flip)

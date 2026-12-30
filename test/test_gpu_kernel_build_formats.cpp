@@ -373,11 +373,11 @@ TEST_CASE("Ladder bins contain all contributing terms")
             for(std::size_t t = groups[g]; t < groups[g + 1]; t++)
             {
                 int element = 1;
-                for(std::size_t k = 0; k < op.terms[t].indices.size(); k++)
+                for(std::size_t k = 0; k < op.terms[t].size(); k++)
                 {
-                    const width_t p = op.terms[t].indices[k];
+                    const auto [p, v] = unpack_indval(op.terms[t].data[k]);
                     element *= fq::term_word::operator_element(
-                        op.terms[t].values[k], std::uint32_t((row >> p) & 1u), std::uint32_t((col >> p) & 1u));
+                        v, std::uint32_t((row >> p) & 1u), std::uint32_t((col >> p) & 1u));
                 }
                 if(element != 0)
                 {

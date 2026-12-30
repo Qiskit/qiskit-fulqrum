@@ -361,9 +361,9 @@ inline OperatorTerms<W> split_operator(const QubitOperator& op, const bool real_
         }
         std::array<Word, 2 * W> flips{};
         bool has_flip = false;
-        for(std::size_t factor = 0; factor < t.indices.size(); factor++)
+        for(std::size_t factor = 0; factor < t.size(); factor++)
         {
-            const unsigned char value = t.values[factor];
+            const auto [qubit_packed, value] = unpack_indval(t.data[factor]);
             if(value == OPER_VALUE_X || value == OPER_VALUE_Y)
             {
                 throw std::invalid_argument(
@@ -372,7 +372,7 @@ inline OperatorTerms<W> split_operator(const QubitOperator& op, const bool real_
             }
             if(value == OPER_VALUE_PLUS || value == OPER_VALUE_MINUS)
             {
-                const int qubit = static_cast<int>(t.indices[factor]);
+                const int qubit = static_cast<int>(qubit_packed);
                 const int sector = qubit >= n ? 1 : 0;
                 set_orbital<W>(flips.data() + sector * W, qubit - sector * n);
                 has_flip = true;

@@ -23,13 +23,13 @@ inline void set_weight_ptrs(std::vector<T>& __restrict terms, std::vector<std::s
     vec.resize(0);
     vec.push_back(0);
     std::size_t kk;
-    std::size_t val = terms[0].indices.size();
+    std::size_t val = terms[0].size();
     for(kk = 1; kk < terms.size(); kk++)
     {
-        if(terms[kk].indices.size() > val)
+        if(terms[kk].size() > val)
         {
             vec.push_back(kk);
-            val = terms[kk].indices.size();
+            val = terms[kk].size();
         }
     }
     vec.push_back(terms.size());
@@ -89,13 +89,11 @@ inline void combine_terms(std::vector<T>& __restrict terms,
     auto term_data_sort = [](const T& a, const T& b) -> bool {
         if(a.size() != b.size())
             return a.size() < b.size();
-        if(a.indices != b.indices)
-            return a.indices < b.indices;
-        return a.values < b.values;
+        return a.data < b.data;
     };
     // term data equality check
     auto term_eq = [](const T& a, const T& b) -> bool {
-        return a.indices == b.indices && a.values == b.values;
+        return a.data == b.data;
     };
 
     std::vector<std::vector<T>> temp_results(num_blocks);

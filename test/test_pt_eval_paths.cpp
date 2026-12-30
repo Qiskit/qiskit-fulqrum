@@ -31,11 +31,10 @@ T reference_diagonal(const KeyBitset& row, const std::vector<OperatorTerm_t>& te
     {
         accum_element(row,
                       row,
-                      term.indices,
-                      term.values,
+                      term.data,
                       term.coeff,
                       term.real_phase,
-                      term.indices.size(),
+                      static_cast<unsigned int>(term.size()),
                       val);
     }
     return val;

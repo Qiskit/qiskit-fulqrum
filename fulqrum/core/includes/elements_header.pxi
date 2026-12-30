@@ -17,8 +17,7 @@ cdef extern from "../src/elements.hpp":
 
     void accum_element(const bitset_t& row,
                        const bitset_t& col,
-                       const vector[width_t] inds,
-                       const vector[unsigned char] val,
+                       const vector[width_t] data,
                        const double complex& coeff,
                        const int real_phase,
                        const unsigned int N,
