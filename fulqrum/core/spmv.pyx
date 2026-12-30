@@ -212,6 +212,7 @@ cdef class FulqrumSpMV():
         self.real_diag_vec = np.empty(shape=(1,), dtype=float)
         self.complex_diag_vec = np.empty(shape=(1,), dtype=complex)
 
+    @cython.boundscheck(False)
     cdef _compute_diag_via_blas(self,
                                 object alpha_strings,
                                 object beta_strings,
@@ -265,14 +266,13 @@ cdef class FulqrumSpMV():
             Fc_ptr = &mv_Fc[0, 0]
             G_ptr  = &mv_G[0, 0]
 
-        with nogil:
-            _diag_factors(alpha_word_count, beta_word_count,
-                          <const unsigned long long*>&alpha_uint[0],
-                          <const unsigned long long*>&beta_uint[0],
-                          self.diag_oper,
-                          num_alpha_qubits, a0, a1, n_b,
-                          &mv_d_alpha[0], &mv_d_beta[0],
-                          Fc_ptr, G_ptr)
+        _diag_factors(alpha_word_count, beta_word_count,
+                        <const unsigned long long*>&alpha_uint[0],
+                        <const unsigned long long*>&beta_uint[0],
+                        self.diag_oper,
+                        num_alpha_qubits, a0, a1, n_b,
+                        &mv_d_alpha[0], &mv_d_beta[0],
+                        Fc_ptr, G_ptr)
 
         if n_cross > 0:
             out_2d = G_arr @ Fc_arr.T   # (n_b, na_local)
@@ -921,6 +921,7 @@ cdef class FulqrumSpMV():
         out += diag_alpha[None, :]
         return out.ravel()
 
+    @cython.boundscheck(False)
     def diag_separable_pieces(self,
             alpha_strings,
             beta_strings,
@@ -966,17 +967,16 @@ cdef class FulqrumSpMV():
         mv_db_lin = db_lin_arr
         mv_const = const_arr
 
-        with nogil:
-            _diag_factors(alpha_word_count, beta_word_count,
-                          <const unsigned long long*>&alpha_uint[0],
-                          <const unsigned long long*>&beta_uint[0],
-                          self.diag_oper,
-                          num_alpha_qubits, a0, a1, n_b,
-                          &mv_d_alpha[0], &mv_d_beta[0],
-                          c_null, c_null)
-            ok = compute_diag_cross_factors[double](
-                self.diag_oper, num_alpha_qubits, num_beta_qubits,
-                &mv_V[0, 0], &mv_da_lin[0], &mv_db_lin[0], &mv_const[0])
+        _diag_factors(alpha_word_count, beta_word_count,
+                        <const unsigned long long*>&alpha_uint[0],
+                        <const unsigned long long*>&beta_uint[0],
+                        self.diag_oper,
+                        num_alpha_qubits, a0, a1, n_b,
+                        &mv_d_alpha[0], &mv_d_beta[0],
+                        c_null, c_null)
+        ok = compute_diag_cross_factors[double](
+            self.diag_oper, num_alpha_qubits, num_beta_qubits,
+            &mv_V[0, 0], &mv_da_lin[0], &mv_db_lin[0], &mv_const[0])
 
         if not ok:
             return d_alpha_arr, d_beta_arr, V_arr, False
@@ -1036,7 +1036,7 @@ cdef void _diag_factors(int alpha_words, int beta_words,
                         const QubitOperator_t& diag_oper,
                         unsigned int num_alpha, size_t a0, size_t a1, size_t n_b,
                         double* d_alpha_out, double* d_beta_out,
-                        double* Fc_out, double* G_out) except * nogil:
+                        double* Fc_out, double* G_out):
     if alpha_words == 1 and beta_words == 1:
         compute_diag_factors[double](alpha_uint, beta_uint, diag_oper, num_alpha, a0, a1, n_b,
                                      d_alpha_out, d_beta_out, Fc_out, G_out)

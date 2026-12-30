@@ -30,10 +30,10 @@ def operator_case(name, directory):
     from fulqrum.gpu.common.operator_arrays import to_gpu_arrays
 
     if name == "fe4s4":
-        from fulqrum.convert import fcidump_to_fq_fermionic_op
+        from fulqrum.convert import fcidump_to_fq_op
         from fulqrum.test.conftest import fe4s4_alpha_strings, fe4s4_fcidump
 
-        op = fcidump_to_fq_fermionic_op(
+        op = fcidump_to_fq_op(
             str(fe4s4_fcidump(directory))
         ).extended_jw_transformation()
         op, _ = op.remove_constant_terms()

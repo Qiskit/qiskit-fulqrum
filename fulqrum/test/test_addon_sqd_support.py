@@ -23,7 +23,12 @@ import fulqrum as fq
 from fulqrum.addon_sqd_support import sci_solver_from_integrals
 from fulqrum.convert.integrals import integrals_to_fq_fermionic_op
 
-qiskit_addon_sqd = pytest.importorskip("qiskit_addon_sqd")
+try:
+    from qiskit_sqd import counts as sqd_counts
+    from qiskit_sqd import fermion as sqd_fermion
+except ImportError:  # qiskit-addon-sqd, before the rename to qiskit-sqd
+    sqd_counts = pytest.importorskip("qiskit_addon_sqd.counts")
+    sqd_fermion = pytest.importorskip("qiskit_addon_sqd.fermion")
 
 
 @pytest.fixture(scope="module")
@@ -57,10 +62,10 @@ STRINGS_B = np.array([0b0011, 0b0110, 0b1010, 0b1100])
 
 def test_matches_the_addon_default_solver(h4):
     """The energy, amplitudes and occupancies agree with the addon's PySCF solver."""
-    from qiskit_addon_sqd.fermion import solve_sci
-
     hcore, eri, norb, nelec = h4
-    expected = solve_sci((STRINGS_A, STRINGS_B), hcore, eri, norb=norb, nelec=nelec)
+    expected = sqd_fermion.solve_sci(
+        (STRINGS_A, STRINGS_B), hcore, eri, norb=norb, nelec=nelec
+    )
 
     solver = sci_solver_from_integrals(hcore, eri, tol=1e-12)
     (result,) = solver([(STRINGS_A, STRINGS_B)], hcore, eri, norb, nelec)
@@ -289,9 +294,6 @@ def test_primme_needs_no_adapter(h4):
 
 def test_drives_the_addon_configuration_recovery_loop():
     """The solver works as the sci_solver argument of the addon's loop."""
-    from qiskit_addon_sqd.counts import generate_bit_array_uniform
-    from qiskit_addon_sqd.fermion import diagonalize_fermionic_hamiltonian
-
     mol = pyscf.gto.Mole()
     mol.build(
         atom=[["N", (0, 0, 0)], ["N", (1.0, 0, 0)]],
@@ -312,8 +314,8 @@ def test_drives_the_addon_configuration_recovery_loop():
     exact_energy = cas.run().e_tot
 
     rng = np.random.default_rng(24)
-    bit_array = generate_bit_array_uniform(5_000, 2 * norb, rand_seed=rng)
-    result = diagonalize_fermionic_hamiltonian(
+    bit_array = sqd_counts.generate_bit_array_uniform(5_000, 2 * norb, rand_seed=rng)
+    result = sqd_fermion.diagonalize_fermionic_hamiltonian(
         hcore,
         eri,
         bit_array,

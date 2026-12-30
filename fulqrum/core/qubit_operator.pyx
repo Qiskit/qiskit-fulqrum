@@ -31,6 +31,7 @@ from .bitset cimport Bitset
 from .constants cimport width_t
 from .constants import np_width_t
 
+
 from collections.abc import Iterable
 from pathlib import Path
 import time
@@ -48,6 +49,8 @@ include "includes/offdiag_grouping_header.pxi"
 include "includes/converters.pxi"
 include "includes/io.pxi"
 include "includes/diag_header.pxi"
+
+from fulqrum.core.constants cimport MAX_WIDTH
 
 
 cdef const OperatorTerm_t EmptyOperatorTerm
@@ -72,6 +75,8 @@ cdef class QubitOperator():
 
     def __cinit__(self, unsigned int width,
                   object operators=None):
+        if width < 1 or width > MAX_WIDTH:
+            raise FulqrumError(f"Operator width is out of bounds: [1, {MAX_WIDTH}]")
         self.oper.width = width
         self.oper.sorted = False
         cdef object item
@@ -133,6 +138,8 @@ cdef class QubitOperator():
         Returns:
             QubitOperator: Constant operator
         """
+        if width < 1 or width > MAX_WIDTH:
+            raise FulqrumError(f"Operator width is out of bounds: [1, {MAX_WIDTH}]")
         cdef QubitOperator out = QubitOperator(width, [()])
         out.oper.terms[0].coeff = coeff
         return out
@@ -969,6 +976,19 @@ cdef class QubitOperator():
         cdef QubitOperator out = QubitOperator(1) #dummy width
         out.oper = out.oper.from_json(str(filename))
         return out
+
+    @classmethod
+    def from_fcidump(self, filename):
+        """Load a QubitOperator from a FCIDump file
+
+        Parameters:
+            filename (str): File to load from
+
+        Returns:
+            QubitOperator
+        """
+        from ..convert import fcidump_to_fq_op
+        return fcidump_to_fq_op(filename, optype=1)
 
     def fast_diag_compatible(self):
         """Is operator compatible with fast diagonal computation
