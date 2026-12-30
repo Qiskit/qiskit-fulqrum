@@ -207,7 +207,8 @@ void check_plan_elements(const GroupedOperator& grouped,
             for(std::size_t term = grouped.ptrs[group]; term < grouped.ptrs[group + 1]; term++)
             {
                 const OperatorTerm_t& t = grouped.off.terms[term];
-                accum_element(row, col, t.indices, t.values, t.coeff, t.real_phase, t.indices.size(), expected);
+                accum_element(row, col, t.data, t.coeff, t.real_phase,
+                              static_cast<unsigned int>(t.size()), expected);
             }
             const complex planned = tables.element(group, row.m_bits.data());
             CHECK(std::abs(planned - expected) < 1e-12);

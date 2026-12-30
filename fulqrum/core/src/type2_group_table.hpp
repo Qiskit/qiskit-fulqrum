@@ -139,20 +139,21 @@ inline std::uint16_t term_row_pattern_mask(const OperatorTerm_t& term,
 
     std::size_t term_pos = 0;
     std::size_t flip_pos = 0;
-    const std::size_t term_length = term.indices.size();
+    const std::size_t term_length = term.size();
     while(term_pos < term_length && flip_pos < num_inds)
     {
-        if(term.indices[term_pos] < inds[flip_pos])
+        const auto [term_idx, term_val] = unpack_indval(term.data[term_pos]);
+        if(term_idx < inds[flip_pos])
         {
             term_pos++;
         }
-        else if(term.indices[term_pos] > inds[flip_pos])
+        else if(term_idx > inds[flip_pos])
         {
             flip_pos++;
         }
         else
         {
-            const unsigned char value = term.values[term_pos];
+            const unsigned char value = term_val;
             if(value == OPER_VALUE_PLUS)
             {
                 fixed_positions |= (1u << flip_pos);
@@ -214,7 +215,7 @@ inline bool term_is_compat_jw_4flip(const OperatorTerm_t& term, const width_t* _
 
     const std::size_t expected_length = 4 + static_cast<std::size_t>(second - first - 1) +
                                         static_cast<std::size_t>(fourth - third - 1);
-    if(term.indices.size() != expected_length)
+    if(term.size() != expected_length)
     {
         return false;
     }
@@ -228,15 +229,15 @@ inline bool term_is_compat_jw_4flip(const OperatorTerm_t& term, const width_t* _
         {
             for(width_t idx = ladder_pair[kk - 1] + 1; idx < ladder_pair[kk]; idx++, pos++)
             {
-                if(term.indices[pos] != idx || term.values[pos] != OPER_VALUE_Z)
+                const auto [z_ind, z_val] = unpack_indval(term.data[pos]);
+                if(z_ind != idx || z_val != OPER_VALUE_Z)
                 {
                     return false;
                 }
             }
         }
-        const unsigned char value = term.values[pos];
-        if(term.indices[pos] != ladder_pair[kk] ||
-           (value != OPER_VALUE_PLUS && value != OPER_VALUE_MINUS))
+        const auto [ind, value] = unpack_indval(term.data[pos]);
+        if(ind != ladder_pair[kk] || (value != OPER_VALUE_PLUS && value != OPER_VALUE_MINUS))
         {
             return false;
         }

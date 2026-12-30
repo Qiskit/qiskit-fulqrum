@@ -16,6 +16,11 @@ import numpy as np
 cimport numpy as np
 
 from ...core.spmv cimport FulqrumSpMV
+from ...core.constants cimport width_t
+
+cdef extern from "../../core/src/packing.hpp":
+    width_t unpack_ind(width_t packed_data)
+    unsigned char unpack_val(width_t packed_data)
 
 
 @cython.boundscheck(False)
@@ -70,8 +75,8 @@ def to_gpu_arrays(FulqrumSpMV spmv, bint skip_diag=False):
         }
 
     for kk in range(T):
-        if spmv.oper.terms[kk].indices.size() > max_inds:
-            max_inds = spmv.oper.terms[kk].indices.size()
+        if spmv.oper.terms[kk].data.size() > max_inds:
+            max_inds = spmv.oper.terms[kk].data.size()
         if spmv.oper.terms[kk].proj_indices.size() > max_proj:
             max_proj = spmv.oper.terms[kk].proj_indices.size()
     for kk in range(G):
@@ -114,11 +119,11 @@ def to_gpu_arrays(FulqrumSpMV spmv, bint skip_diag=False):
         c = spmv.oper.terms[kk].coeff
         mv_term_coeffs_re[kk]  = c.real
         mv_term_real_phase[kk] = <np.int8_t>spmv.oper.terms[kk].real_phase
-        sz = spmv.oper.terms[kk].indices.size()
+        sz = spmv.oper.terms[kk].data.size()
         mv_term_num_ops[kk] = <np.uint16_t>sz
         for j in range(sz):
-            mv_term_inds[kk, j] = <np.uint8_t>spmv.oper.terms[kk].indices[j]
-            mv_term_vals[kk, j] = spmv.oper.terms[kk].values[j]
+            mv_term_inds[kk, j] = <np.uint8_t>unpack_ind(spmv.oper.terms[kk].data[j])
+            mv_term_vals[kk, j] = <np.uint8_t>unpack_val(spmv.oper.terms[kk].data[j])
         sz = spmv.oper.terms[kk].proj_indices.size()
         mv_term_num_proj[kk] = <np.uint16_t>sz
         for j in range(sz):

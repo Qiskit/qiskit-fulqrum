@@ -70,10 +70,12 @@ def qubitoperator_to_matrix(QubitOperator op):
     cdef OperatorTerm_t * term
     cdef size_t kk, jj
     cdef list str_list
+    cdef pair[width_t, unsigned char] indval
     for kk in range(num_terms):
         term = &op.oper.terms[kk]
         str_list = ['I'] * width
-        for jj in range(term.indices.size()):
-            str_list[term.indices[jj]] = IND_TO_STR[term.values[jj]]
+        for jj in range(term.data.size()):
+            indval = unpack_indval(term.data[jj])
+            str_list[indval.first] = IND_TO_STR[indval.second]
         A += term.coeff * kron_str(str_list[::-1])
     return A

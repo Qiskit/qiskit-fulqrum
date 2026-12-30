@@ -205,9 +205,10 @@ inline std::vector<std::complex<double>> flip_values(const OperatorTerm_t& term,
                                                      const std::vector<unsigned int>& patterns)
 {
     std::vector<std::complex<double>> values(patterns.size(), term.coeff);
-    for(std::size_t factor = 0; factor < term.indices.size(); factor++)
+    for(std::size_t factor = 0; factor < term.size(); factor++)
     {
-        const auto position = std::find(flips.begin(), flips.end(), term.indices[factor]);
+        const auto [qubit, value] = unpack_indval(term.data[factor]);
+        const auto position = std::find(flips.begin(), flips.end(), qubit);
         if(position == flips.end())
         {
             continue;
@@ -216,7 +217,7 @@ inline std::vector<std::complex<double>> flip_values(const OperatorTerm_t& term,
         for(std::size_t pattern = 0; pattern < patterns.size(); pattern++)
         {
             const double row_bit = static_cast<double>((patterns[pattern] >> flip) & 1u);
-            values[pattern] *= operator_entry(term.values[factor], row_bit, false);
+            values[pattern] *= operator_entry(value, row_bit, false);
         }
     }
     return values;
@@ -236,16 +237,15 @@ inline void diagonal_masks(const OperatorTerm_t& term,
                            KeyWord* target)
 {
     std::fill_n(target, 3 * num_words, KeyWord(0));
-    for(std::size_t factor = 0; factor < term.indices.size(); factor++)
+    for(std::size_t factor = 0; factor < term.size(); factor++)
     {
-        const width_t qubit = term.indices[factor];
+        const auto [qubit, value] = unpack_indval(term.data[factor]);
         const std::size_t word = qubit / KEY_WORD_BITS;
         const KeyWord bit = KeyWord(1) << (qubit % KEY_WORD_BITS);
         if((keep[word] & bit) == 0)
         {
             continue;
         }
-        const unsigned char value = term.values[factor];
         if(value == OPER_VALUE_Z)
         {
             target[2 * num_words + word] |= bit;

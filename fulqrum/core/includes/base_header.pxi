@@ -32,8 +32,7 @@ cdef extern from "../src/base.hpp":
     # structures
     ctypedef struct OperatorTerm_t:
         double complex coeff
-        vector[width_t] indices
-        vector[unsigned char] values
+        vector[width_t] data
         vector[width_t] proj_indices
         vector[width_t] proj_bits
         width_t offdiag_weight

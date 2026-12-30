@@ -189,9 +189,12 @@ inline void term_group_sort(std::vector<OperatorTerm_t>& terms,
                 // (indices are already stored in ascending order, so no sort needed)
                 std::vector<width_t> key;
                 key.reserve(term->offdiag_weight);
-                for(std::size_t idx = 0; idx < term->values.size(); idx++)
-                    if(term->values[idx] > 2)
-                        key.push_back(term->indices[idx]);
+                for(std::size_t idx = 0; idx < term->data.size(); idx++)
+                {
+                    const auto [ind, val] = unpack_indval(term->data[idx]);
+                    if(val > 2)
+                        key.push_back(ind);
+                }
 
                 auto result = pattern_to_group.emplace(key, 0);
                 if(result.second) // new pattern: allocate a new group
@@ -235,11 +238,12 @@ inline width_t term_ladder_int(const OperatorTerm& term, width_t ladder_width)
 {
     width_t subset = 0;
     width_t kk, counter = 0;
-    for(kk = 0; kk < term.indices.size(); kk++)
+    for(kk = 0; kk < term.size(); kk++)
     {
-        if(term.values[kk] > 4)
+        const auto [ind, val] = unpack_indval(term.data[kk]);
+        if(val > 4)
         {
-            subset = subset | ((width_t)term.values[kk] - (width_t)5) << counter;
+            subset = subset | ((width_t)val - (width_t)5) << counter;
             counter += 1;
         }
     }
@@ -303,11 +307,12 @@ inline void compute_term_offdiag_inds(const OperatorTerm_t& term, width_t* offdi
 {
     std::size_t kk;
     unsigned int counter = 0;
-    for(kk = 0; kk < term.indices.size(); kk++)
+    for(kk = 0; kk < term.size(); kk++)
     {
-        if(term.values[kk] > 2)
+        const auto [ind, val] = unpack_indval(term.data[kk]);
+        if(val > 2)
         {
-            offdiag_inds[counter] = term.indices[kk];
+            offdiag_inds[counter] = ind;
             counter += 1;
         }
     }
@@ -506,8 +511,7 @@ typedef struct QubitOperator
             if(*it != 73)
             {
                 val = oper_map[*it];
-                term.values.push_back(val);
-                term.indices.push_back(counter);
+                term.data.push_back(pack_indval(counter, val));
             }
             counter += 1;
         }
@@ -644,10 +648,11 @@ typedef struct QubitOperator
         {
             term = self.terms[kk];
             os << "{";
-            for(jj = 0; jj < term.indices.size(); jj++)
+            for(jj = 0; jj < term.size(); jj++)
             {
-                os << rev_oper_map[term.values[jj]] << ":" << term.indices[jj];
-                if(jj != term.indices.size() - 1)
+                auto [ind, val] = unpack_indval(term.data[jj]);
+                os << rev_oper_map[val] << ":" << ind;
+                if(jj != term.size() - 1)
                 {
                     os << " ";
                 }
@@ -802,7 +807,7 @@ typedef struct QubitOperator
         double out = 0;
         for(std::size_t kk = 0; kk < terms.size(); kk++)
         {
-            if(!terms[kk].indices.size())
+            if(!terms[kk].size())
             {
                 out += terms[kk].coeff.real();
             }
@@ -818,7 +823,7 @@ typedef struct QubitOperator
         QubitOperator out = QubitOperator(this->width);
         for(std::size_t kk = 0; kk < this->size(); kk++)
         {
-            if(terms[kk].indices.size())
+            if(terms[kk].size())
             {
                 out.terms.push_back(terms[kk]);
             }
@@ -835,12 +840,12 @@ typedef struct QubitOperator
 // sort by weight
 #ifdef FQ_TBB
         tbb::parallel_sort(terms.begin(), terms.end(), [&](OperatorTerm term1, OperatorTerm term2) {
-            return term1.indices.size() < term2.indices.size();
+            return term1.size() < term2.size();
         });
 #else
         boost::sort::pdqsort(
             terms.begin(), terms.end(), [&](OperatorTerm term1, OperatorTerm term2) {
-                return term1.indices.size() < term2.indices.size();
+                return term1.size() < term2.size();
             });
 #endif
         set_sorting_flags(*this, "weight");

@@ -125,12 +125,11 @@ inline TermMasks build_term_masks(const std::vector<OperatorTerm_t>& terms,
         KeyWord* expect = num_words ? mask + num_words : nullptr;
         KeyWord* parity = num_words ? expect + num_words : nullptr;
         unsigned int num_y = 0;
-        for(std::size_t factor = 0; factor < term.indices.size(); factor++)
+        for(std::size_t factor = 0; factor < term.size(); factor++)
         {
-            const width_t qubit = term.indices[factor];
+            const auto [qubit, value] = unpack_indval(term.data[factor]);
             const std::size_t word = qubit / KEY_WORD_BITS;
             const KeyWord bit = KeyWord(1) << (qubit % KEY_WORD_BITS);
-            const unsigned char value = term.values[factor];
             if(value == OPER_VALUE_Z)
             {
                 parity[word] |= bit;

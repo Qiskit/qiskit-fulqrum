@@ -156,11 +156,14 @@ inline void operator_to_json(const T& oper, const std::string& filename, bool ov
         std::string s = "";
         if constexpr(std::is_same_v<T, QubitOperator>)
         {
+            indices.clear();
             for(width_t kk = 0; kk < term.size(); kk++)
             {
-                s += rev_oper_map[term.values[kk]];
+                auto [ind, val] = unpack_indval(term.data[kk]);
+                indices.push_back(ind);
+                s += rev_oper_map[val];
             }
-            json_term = {s, term.indices, {term.coeff.real(), term.coeff.imag()}};
+            json_term = {s, indices, {term.coeff.real(), term.coeff.imag()}};
         }
         else if constexpr(std::is_same_v<T, FermionicOperator>)
         {

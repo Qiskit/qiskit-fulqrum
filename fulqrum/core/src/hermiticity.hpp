@@ -73,11 +73,12 @@ inline bool terms_are_hermitian(const std::vector<OperatorTerm_t>& terms,
             const OperatorTerm_t& term = terms[index];
             std::complex<double> forward = term.coeff;
             std::complex<double> backward = std::conj(term.coeff);
-            for(std::size_t factor = 0; factor < term.indices.size(); factor++)
+            for(std::size_t factor = 0; factor < term.size(); factor++)
             {
-                const double row_bit = point[term.indices[factor]];
-                forward *= operator_entry(term.values[factor], row_bit, false);
-                backward *= std::conj(operator_entry(term.values[factor], row_bit, true));
+                const auto [qubit, value] = unpack_indval(term.data[factor]);
+                const double row_bit = point[qubit];
+                forward *= operator_entry(value, row_bit, false);
+                backward *= std::conj(operator_entry(value, row_bit, true));
             }
             value += forward;
             adjoint += backward;
